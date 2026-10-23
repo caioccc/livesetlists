@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import requests
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
 from PySide6.QtCore import QAbstractTableModel, QThread, QModelIndex, QObject, QPointF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QSoundEffect
@@ -26,6 +30,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QAbstractItemView,
     QGridLayout,
     QHeaderView,
     QHBoxLayout,
@@ -73,6 +78,7 @@ APP_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_PATH = APP_DIR / "live-setlists.sqlite3"
 API_URL = os.getenv("YOUTUBE_API_URL", "http://localhost:8000").rstrip("/")
 DOWNLOADS_DIR = Path(os.getenv("YOUTUBE_DOWNLOADS_DIR", Path.cwd() / "downloads" / "mp3"))
+DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def application_asset(name: str) -> Path:
@@ -280,6 +286,22 @@ class Database:
 
     def song(self, song_id: int) -> sqlite3.Row | None:
         return self.connection.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+
+    def delete_songs(self, song_ids: list[int]) -> int:
+        ids = [int(song_id) for song_id in song_ids]
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        self.connection.execute(
+            f"DELETE FROM performance_events WHERE song_id IN ({placeholders})",
+            ids,
+        )
+        cursor = self.connection.execute(
+            f"DELETE FROM songs WHERE id IN ({placeholders})",
+            ids,
+        )
+        self.connection.commit()
+        return int(cursor.rowcount)
 
     def update_stage_notes(self, song_id: int, notes: str) -> None:
         self.connection.execute("UPDATE songs SET stage_notes = ? WHERE id = ?", (notes, song_id))
@@ -528,7 +550,7 @@ class Database:
 
 
 class SongModel(QAbstractTableModel):
-    HEADERS = ["Título", "Artista", "Arquivo"]
+    HEADERS = ["Título", "Artista", "Tom original", "Tom customizado", "Arquivo"]
 
     def __init__(self, database: Database) -> None:
         super().__init__()
@@ -551,7 +573,14 @@ class SongModel(QAbstractTableModel):
         if not index.isValid() or role != Qt.ItemDataRole.DisplayRole:
             return None
         row = self.rows[index.row()]
-        return (row["title"], row["artist"], row["file_path"])[index.column()]
+        values = (
+            row["title"],
+            row["artist"],
+            row["original_key"] or "—",
+            row["musical_key"] or "—",
+            row["file_path"],
+        )
+        return values[index.column()]
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> object:
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
@@ -569,6 +598,30 @@ class SearchWorker(QObject):
 
     def run(self) -> None:
         try:
+            if yt_dlp is not None:
+                options = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True}
+                with yt_dlp.YoutubeDL(options) as downloader:
+                    data = downloader.extract_info(f"ytsearch50:{self.query}", download=False)
+                results = []
+                for entry in (data or {}).get("entries", []):
+                    if not entry or not entry.get("id"):
+                        continue
+                    duration = entry.get("duration")
+                    if isinstance(duration, (int, float)):
+                        duration = int(duration)
+                    results.append(
+                        {
+                            "id": entry.get("id"),
+                            "video_id": entry.get("id"),
+                            "title": entry.get("title") or "Sem título",
+                            "channel": entry.get("channel") or entry.get("uploader") or "Canal desconhecido",
+                            "duration": duration,
+                            "thumbnail": entry.get("thumbnail") or f"https://i.ytimg.com/vi/{entry['id']}/hqdefault.jpg",
+                            "url": f"https://www.youtube.com/watch?v={entry['id']}",
+                        }
+                    )
+                self.finished.emit(results)
+                return
             response = requests.get(
                 f"{API_URL}/api/search", params={"query": self.query}, timeout=60
             )
@@ -578,7 +631,6 @@ class SearchWorker(QObject):
             self.finished.emit(payload["results"])
         except Exception as exc:
             self.failed.emit(str(exc))
-
 
 class DownloadWorker(QObject):
     progress = Signal(dict)
@@ -591,10 +643,30 @@ class DownloadWorker(QObject):
 
     def run(self) -> None:
         try:
+            if yt_dlp is not None:
+                total = len(self.items)
+                for index, item in enumerate(self.items):
+                    video_id = item.get("video_id") or item.get("id")
+                    if not video_id:
+                        raise RuntimeError("Item sem ID do YouTube.")
+                    self.progress.emit({"status": "baixando", "completed": index, "total": total})
+                    options = {
+                        "format": "bestaudio/best",
+                        "outtmpl": str(DOWNLOADS_DIR / "%(title).200s [%(id)s].%(ext)s"),
+                        "noplaylist": True,
+                        "quiet": True,
+                        "no_warnings": True,
+                        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+                    }
+                    with yt_dlp.YoutubeDL(options) as downloader:
+                        downloader.download([f"https://www.youtube.com/watch?v={video_id}"])
+                self.progress.emit({"status": "completed", "completed": total, "total": total})
+                self.finished.emit({"status": "completed"})
+                return
             response = requests.post(f"{API_URL}/api/download", json={"items": self.items}, timeout=30)
             payload = response.json()
             if not response.ok:
-                raise RuntimeError(payload.get("detail", "Falha ao criar download."))
+                raise RuntimeError(payload.get("detail", "Falha ao create download."))
             job_id = payload["job_id"]
             while True:
                 status_response = requests.get(f"{API_URL}/api/download/{job_id}", timeout=30)
@@ -610,7 +682,6 @@ class DownloadWorker(QObject):
                 QThread.sleep(1)
         except Exception as exc:
             self.failed.emit(str(exc))
-
 
 def normalize_download_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = []
@@ -645,7 +716,7 @@ class SearchPage(QWidget):
         self.search_input.setPlaceholderText("Artista, música ou gênero")
         self.search_button = QPushButton("Buscar")
         self.download_button = QPushButton("Baixar selecionados")
-        self.status_label = QLabel("Conecte o downloader Docker em http://localhost:8000")
+        self.status_label = QLabel("Busca e download locais com yt-dlp (sem Docker)")
         self.cards = QVBoxLayout()
         self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
         content = QWidget()
@@ -969,6 +1040,7 @@ class CountdownOverlay(QWidget):
 class LibraryPage(QWidget):
     song_selected = Signal(int)
     sync_requested = Signal()
+    songs_removed = Signal(list)
 
     def __init__(self, database: Database) -> None:
         super().__init__()
@@ -976,19 +1048,26 @@ class LibraryPage(QWidget):
         self.model = SongModel(database)
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.doubleClicked.connect(lambda index: self.song_selected.emit(self.model.rows[index.row()]["id"]))
+        self.table.selectionModel().selectionChanged.connect(self.update_remove_button)
         self.import_button = QPushButton("Importar MP3")
         self.import_button.clicked.connect(self.import_mp3)
         self.refresh_button = QPushButton("Atualizar")
-        self.refresh_button.clicked.connect(self.model.reload)
+        self.refresh_button.clicked.connect(self.reload)
+        self.remove_button = QPushButton("Remover selecionadas")
+        self.remove_button.clicked.connect(self.remove_selected)
+        self.remove_button.setEnabled(False)
         self.sync_button = QPushButton("Sincronizar tablet")
         self.sync_button.clicked.connect(self.sync_requested.emit)
         buttons = QHBoxLayout()
         buttons.addWidget(self.import_button)
         buttons.addWidget(self.refresh_button)
+        buttons.addWidget(self.remove_button)
         buttons.addWidget(self.sync_button)
         buttons.addStretch()
         layout = QVBoxLayout(self)
@@ -996,11 +1075,51 @@ class LibraryPage(QWidget):
         layout.addWidget(QLabel("Biblioteca — dê duplo clique para editar marcadores"))
         layout.addWidget(self.table)
 
+    def reload(self) -> None:
+        self.model.reload()
+        self.update_remove_button()
+
+    def selected_song_ids(self) -> list[int]:
+        rows = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [
+            int(self.model.rows[row]["id"])
+            for row in rows
+            if 0 <= row < len(self.model.rows)
+        ]
+
+    def update_remove_button(self, *_: object) -> None:
+        self.remove_button.setEnabled(bool(self.selected_song_ids()))
+
     def import_mp3(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Importar músicas", "", "Áudio (*.mp3 *.wav *.m4a *.ogg)")
         for path in paths:
             self.database.import_song(path)
-        self.model.reload()
+        self.reload()
+
+    def remove_selected(self) -> None:
+        song_ids = self.selected_song_ids()
+        if not song_ids:
+            return
+        titles = []
+        for song_id in song_ids:
+            song = self.database.song(song_id)
+            if song:
+                titles.append(song["title"])
+        preview = "\n".join(titles[:8])
+        if len(titles) > 8:
+            preview += f"\n... e mais {len(titles) - 8}"
+        answer = QMessageBox.question(
+            self,
+            "Remover da biblioteca",
+            f"Remover {len(song_ids)} música(s) da biblioteca?\n\n{preview}\n\n"
+            "Os arquivos de áudio não serão apagados. O conteúdo já sincronizado no tablet permanece.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        removed = self.database.delete_songs(song_ids)
+        self.reload()
+        self.songs_removed.emit(song_ids)
+        QMessageBox.information(self, "Biblioteca", f"{removed} música(s) removida(s) da biblioteca.")
 
 
 def qr_pixmap(text: str, size: int = 280) -> QPixmap | None:
@@ -1216,6 +1335,21 @@ class SongEditorPage(QWidget):
                 self.chords.setItem(row_index, column, QTableWidgetItem(value))
         self.waveform.set_track(max(song["duration_ms"], self.player.duration(), 1), [(row["name"], row["start_ms"]) for row in sections])
         self.refresh_sections()
+
+    def clear_song(self) -> None:
+        self.song_id = None
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.song_label.setText("Nenhuma música selecionada")
+        self.metadata_label.setText("BPM: — | Tom: — | Cifras: —")
+        self.bpm_input.clear()
+        self.key_input.clear()
+        self.original_key_input.clear()
+        self.stage_notes_input.clear()
+        self.markers.setRowCount(0)
+        self.chords.setRowCount(0)
+        self.section_ids = []
+        self.waveform.set_track(1, [])
 
     def export_markers(self) -> None:
         if self.song_id is None:
@@ -1761,6 +1895,7 @@ class LivePage(QWidget):
         self.metronome_timer = QTimer(self)
         self.metronome_timer.timeout.connect(self.metronome_tick)
         self.setlist_combo = QComboBox()
+        self.setlist_combo.setPlaceholderText("Selecione uma setlist")
         self.repertoire = QListWidget()
         self.repertoire_toggle = QPushButton("Músicas")
         self.repertoire_toggle.clicked.connect(self.toggle_repertoire)
@@ -1897,30 +2032,33 @@ class LivePage(QWidget):
         time_marks.addWidget(self.duration_label)
         time_layout.addWidget(self.elapsed_label)
         time_layout.addLayout(time_marks)
-        self.current_section_card = SectionCard(0)
-        self.current_section_card.double_clicked.connect(self.player.setPosition)
-        self.current_section_card_layout = QVBoxLayout(self.current_section_card)
-        self.current_section_card_layout.setContentsMargins(18, 12, 18, 12)
-        self.current_section_card.setMinimumHeight(150)
-        self.current_section_card.setMaximumHeight(260)
-        self.pulse_timer = QTimer(self)
-        self.pulse_timer.setInterval(700)
-        self.pulse_timer.timeout.connect(self.toggle_current_section_pulse)
-        self.pulse_on = False
-        self.current_section_name = QLabel("Nenhuma seção")
-        self.current_section_time = QLabel("—")
         self.active_section_index = 0
-        self.current_section_card_layout.addWidget(self.current_section_name)
-        self.current_section_card_layout.addWidget(self.current_section_time)
-        self.next_section_cards = QHBoxLayout()
-        self.next_section_cards.setSpacing(8)
-        self.next_section_cards.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.section_cards = QHBoxLayout()
-        self.section_cards.addWidget(self.current_section_card, 2)
-        self.section_cards.addLayout(self.next_section_cards, 5)
+
         self.waveform = WaveformWidget()
         self.waveform.setMinimumHeight(72)
         self.waveform.setMaximumHeight(104)
+        self.current_section_card = SectionCard(0)
+        self.current_section_card.double_clicked.connect(lambda _=0, card=self.current_section_card: self.player.setPosition(int(card.property('section_start_ms') or 0)))
+        self.current_section_card_layout = QVBoxLayout(self.current_section_card)
+        self.current_section_card_layout.setContentsMargins(16, 10, 16, 10)
+        self.current_section_card.setMinimumHeight(110)
+        self.current_section_card.setMaximumHeight(150)
+        self.current_section_name = QLabel("Nenhuma seção")
+        self.current_section_name.setStyleSheet("font-size: 20px; font-weight: 700; color: white;")
+        self.current_section_name.setWordWrap(True)
+        self.current_section_time = QLabel("")
+        self.current_section_time.setStyleSheet("color: white;")
+        self.current_section_card_layout.addWidget(self.current_section_name)
+        self.current_section_card_layout.addWidget(self.current_section_time)
+        self.next_section_cards_layout = QHBoxLayout()
+        self.next_section_cards_layout.setSpacing(8)
+        self.next_section_cards_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.section_cards_container = QHBoxLayout()
+        self.section_cards_container.setSpacing(10)
+        self.section_cards_container.addWidget(self.current_section_card, 2)
+        self.section_cards_container.addLayout(self.next_section_cards_layout, 4)
+        self.section_cards_widget = QWidget()
+        self.section_cards_widget.setLayout(self.section_cards_container)
         self.play = QPushButton()
         self.pause = QPushButton()
         self.stop = QPushButton()
@@ -2017,7 +2155,7 @@ class LivePage(QWidget):
         layout.addWidget(self.waveform)
         layout.addLayout(controls)
         layout.addWidget(chord_block)
-        layout.addLayout(self.section_cards)
+        layout.addWidget(self.section_cards_widget)
         layout.addLayout(side)
         self.refresh_setlists()
         self.update_responsive_layout()
@@ -2040,11 +2178,8 @@ class LivePage(QWidget):
             self.repertoire.setVisible(False)
             self.sections.setFlow(QListWidget.Flow.LeftToRight)
             self.sections.setMaximumHeight(72)
-            self.section_cards.setDirection(QBoxLayout.Direction.TopToBottom)
-            self.current_section_card.setMinimumHeight(220)
             self.time_block.setMaximumHeight(68)
             self.waveform.setMaximumHeight(82)
-            self.current_section_name.setStyleSheet("font-size: 38px; font-weight: 700; color: white;")
             self.volume_label.setVisible(False)
             self.volume_slider.setVisible(False)
             self.current_label.setStyleSheet("font-weight: 700; font-size: 18px;")
@@ -2052,11 +2187,8 @@ class LivePage(QWidget):
             self.repertoire.setVisible(False)
             self.sections.setFlow(QListWidget.Flow.TopToBottom)
             self.sections.setMaximumHeight(16777215)
-            self.section_cards.setDirection(QBoxLayout.Direction.LeftToRight)
-            self.current_section_card.setMinimumHeight(150)
             self.time_block.setMaximumHeight(76)
             self.waveform.setMaximumHeight(104)
-            self.current_section_name.setStyleSheet("font-size: 28px; font-weight: 700; color: white;")
             self.volume_label.setVisible(True)
             self.volume_slider.setVisible(True)
             self.current_label.setStyleSheet("font-weight: 700; font-size: 16px;")
@@ -2082,25 +2214,58 @@ class LivePage(QWidget):
         self.pulse_on = not self.pulse_on
         self.apply_current_section_style()
 
-    def apply_current_section_style(self) -> None:
-        if not self.current_sections:
-            self.current_section_card.setStyleSheet(
-                "QFrame { background-color: #475569; border-radius: 8px; }"
-                "QLabel { color: white; }"
-            )
+
+    def update_section_cards(self) -> None:
+        while self.next_section_cards_layout.count():
+            item = self.next_section_cards_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        sections = self.current_sections
+        if not sections:
+            self.current_section_name.setText("Nenhuma seção")
+            self.current_section_time.setText("")
+            self.current_section_card.setStyleSheet("QFrame { background-color: #475569; border-radius: 8px; } QLabel { color: white; }")
+            self.current_section_card.setProperty("section_start_ms", 0)
             return
-        color = section_color(self.current_sections[self.active_section_index]["name"])
-        border = (
-            "4px solid #f97316"
-            if self.section_alert
-            else "3px solid #f8fafc"
-            if self.pulse_on
-            else "2px solid transparent"
-        )
+        position_ms = self.player.position() if hasattr(self, 'player') else 0
+        active_index = 0
+        for idx, section in enumerate(sections):
+            if position_ms >= int(section["start_ms"]):
+                active_index = idx
+            else:
+                break
+        self.active_section_index = active_index
+        active = sections[active_index]
+        color = section_color(active["name"])
         self.current_section_card.setStyleSheet(
-            f"QFrame {{ background-color: {color}; border: {border}; border-radius: 8px; }}"
-            "QLabel { color: white; }"
+            f"QFrame {{ background-color: {color}; border: 3px solid #ffffff; border-radius: 8px; }} QLabel {{ color: white; }}"
         )
+        self.current_section_card.setProperty("section_start_ms", int(active["start_ms"]))
+        self.current_section_name.setText(active["name"])
+        self.current_section_time.setText(f"Início: {format_time(int(active['start_ms']))}")
+        for section in sections[active_index + 1 : active_index + 6]:
+            card = SectionCard(int(section["start_ms"]))
+            card.double_clicked.connect(self.player.setPosition)
+            layout_card = QVBoxLayout(card)
+            layout_card.setContentsMargins(12, 8, 12, 8)
+            card.setMinimumHeight(90)
+            card.setMaximumHeight(120)
+            name = QLabel(section["name"])
+            name.setStyleSheet("font-weight: 600; color: white;")
+            name.setWordWrap(True)
+            time_lbl = QLabel(f"Início: {format_time(int(section['start_ms']))}")
+            time_lbl.setStyleSheet("color: white;")
+            layout_card.addWidget(name)
+            layout_card.addWidget(time_lbl)
+            c = section_color(section["name"])
+            card.setStyleSheet(f"QFrame {{ background-color: {c}; border: 1px solid rgba(255,255,255,0.4); border-radius: 8px; }} QLabel {{ color: white; }}")
+            self.next_section_cards_layout.addWidget(card)
+    def apply_current_section_style(self) -> None:
+        try:
+            self.update_section_cards()
+        except Exception:
+            pass
+        return
 
     def set_volume(self, value: int) -> None:
         self.audio_output.setVolume(value / 100)
@@ -2386,6 +2551,11 @@ class LivePage(QWidget):
             previous = [start for start in starts if start < position - 500]
             target = previous[-1] if previous else starts[0]
         self.player.setPosition(target)
+        try:
+            self.refresh_sections()
+            self.update_section_cards()
+        except Exception:
+            pass
 
     def change_transposition(self, steps: int) -> None:
         self.transpose_steps = max(-12, min(12, self.transpose_steps + steps))
@@ -2397,14 +2567,15 @@ class LivePage(QWidget):
 
     def refresh_setlists(self) -> None:
         current = self.setlist_combo.currentData()
+        self.setlist_combo.blockSignals(True)
         self.setlist_combo.clear()
         for row in self.database.setlists():
             self.setlist_combo.addItem(row["name"], row["id"])
-        if current is not None:
-            index = self.setlist_combo.findData(current)
-            if index >= 0:
-                self.setlist_combo.setCurrentIndex(index)
-                self.load_setlist()
+        index = self.setlist_combo.findData(current) if current is not None else -1
+        self.setlist_combo.setCurrentIndex(index)
+        self.setlist_combo.blockSignals(False)
+        if index >= 0:
+            self.load_setlist()
 
     def load_setlist(self) -> None:
         if self.setlist_combo.currentData() is None:
@@ -2438,7 +2609,6 @@ class LivePage(QWidget):
             self.remote_bpm = None
             self.current_sections = []
             self.waveform.set_track(1, [])
-            self.update_section_cards([], 0)
 
     def closeEvent(self, event) -> None:
         if self.remote_server is not None:
@@ -2501,13 +2671,17 @@ class LivePage(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, section["start_ms"])
             item.setForeground(QColor(section_color(section["name"])))
             self.sections.addItem(item)
-        self.update_section_cards(self.current_sections, 0)
         self.position_timer.start()
         self.current_title = song["title"]
         self.marquee_offset = 0
         self.update_marquee()
         self.duration_label.setText(f"Fim\n{format_time(max(song['duration_ms'], 0))}")
         self.elapsed_label.setText("0:00")
+        self.active_section_index = 0
+        try:
+            self.update_section_cards()
+        except Exception:
+            pass
 
     def on_position_changed(self, position_ms: int) -> None:
         self.current_position_ms = position_ms
@@ -2552,8 +2726,18 @@ class LivePage(QWidget):
                 active_index = index
             else:
                 break
-        self.update_section_cards(sections, active_index)
         self.sections.setCurrentRow(active_index if sections else -1)
+        if self.active_section_index != active_index:
+            self.active_section_index = active_index
+            try:
+                self.update_section_cards()
+            except Exception:
+                pass
+        else:
+            try:
+                self.update_section_cards()
+            except Exception:
+                pass
 
     def on_duration_changed(self, value: int) -> None:
         if self.current_index < 0 or value <= 0:
@@ -2605,9 +2789,6 @@ class LivePage(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-    def clear_next_section_cards(self) -> None:
-        while self.next_section_cards.count():
-            item = self.next_section_cards.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
@@ -2632,31 +2813,18 @@ class LivePage(QWidget):
         layout.addWidget(time)
         return card
 
-    def update_section_cards(self, sections: list[sqlite3.Row], active_index: int) -> None:
-        self.clear_next_section_cards()
         if not sections:
-            self.pulse_timer.stop()
             self.active_section_index = 0
-            self.current_section_name.setText("Nenhuma seção definida")
             self.current_section_title = "Nenhuma seção definida"
-            self.current_section_time.setText("Adicione marcadores na aba Marcadores")
             self.apply_current_section_style()
             return
         active_index = max(0, min(active_index, len(sections) - 1))
         active = sections[active_index]
         self.active_section_index = active_index
-        self.current_section_card.start_ms = active["start_ms"]
         color = section_color(active["name"])
-        self.pulse_on = False
         self.apply_current_section_style()
-        self.pulse_timer.start()
-        self.current_section_name.setText(active["name"])
         self.current_section_title = active["name"]
-        self.current_section_name.setStyleSheet("font-size: 28px; font-weight: 700; color: white;")
-        self.current_section_time.setText(f"Atual desde {active['start_ms'] / 1000:.1f}s")
-        self.current_section_time.setStyleSheet("font-size: 14px; color: white;")
-        for section in sections[active_index + 1: active_index + 5]:
-            self.next_section_cards.addWidget(self.create_section_card(section))
+        pass
 
 
 class MainWindow(QMainWindow):
@@ -2699,8 +2867,9 @@ class MainWindow(QMainWindow):
         self.fullscreen = False
         self.library.song_selected.connect(self.editor.load_song)
         self.library.sync_requested.connect(self.open_sync_dialog)
+        self.library.songs_removed.connect(self.on_songs_removed)
         self.editor.metadata_saved.connect(self.live.refresh_song_metadata)
-        self.search.song_downloaded.connect(self.library.model.reload)
+        self.search.song_downloaded.connect(self.library.reload)
         self.setlists.setlist_changed.connect(self.live.refresh_setlists)
         tabs = ResponsiveTabWidget()
         tabs.addTab(self.search, "Buscar e baixar")
@@ -2725,6 +2894,12 @@ class MainWindow(QMainWindow):
             )
             return
         SyncDialog(self.sync_server, self).exec()
+
+    def on_songs_removed(self, song_ids: list[int]) -> None:
+        if self.editor.song_id in song_ids:
+            self.editor.clear_song()
+        self.setlists.refresh()
+        self.live.refresh_setlists()
 
     def closeEvent(self, event) -> None:
         if self.sync_server is not None:
