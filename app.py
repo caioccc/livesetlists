@@ -59,9 +59,9 @@ from PySide6.QtWidgets import (
 )
 
 try:
-    from .chordify_client import fetch_chordify, youtube_id_from_filename
+    from .chordify_client import fetch_chordify, open_chordify_login, youtube_id_from_filename
 except ImportError:
-    from chordify_client import fetch_chordify, youtube_id_from_filename
+    from chordify_client import fetch_chordify, open_chordify_login, youtube_id_from_filename
 
 try:
     from .sync_server import SyncServer
@@ -1225,6 +1225,7 @@ class SongEditorPage(QWidget):
         self.add_marker_button = QPushButton("Adicionar seção no cursor")
         self.suggest_markers_button = QPushButton("Sugerir seções automaticamente")
         self.chordify_button = QPushButton("Buscar BPM, tom e cifras")
+        self.chordify_login_button = QPushButton("Abrir login do Chordify")
         self.bpm_input = QLineEdit()
         self.bpm_input.setPlaceholderText("BPM")
         self.bpm_input.setMaximumWidth(120)
@@ -1267,6 +1268,7 @@ class SongEditorPage(QWidget):
         self.suggest_markers_button.clicked.connect(self.suggest_markers)
         self.waveform.marker_moved.connect(self.move_marker)
         self.chordify_button.clicked.connect(self.fetch_chordify_metadata)
+        self.chordify_login_button.clicked.connect(self.open_chordify_login_window)
         self.save_metadata_button.clicked.connect(self.save_song_metadata)
         self.save_notes_button.clicked.connect(self.save_stage_notes)
         self.export_markers_button.clicked.connect(self.export_markers)
@@ -1277,7 +1279,11 @@ class SongEditorPage(QWidget):
         layout.addLayout(controls)
         layout.addWidget(self.add_marker_button)
         layout.addWidget(self.suggest_markers_button)
-        layout.addWidget(self.chordify_button)
+        chordify_controls = QHBoxLayout()
+        chordify_controls.addWidget(self.chordify_button)
+        chordify_controls.addWidget(self.chordify_login_button)
+        chordify_controls.addStretch()
+        layout.addLayout(chordify_controls)
         metadata_controls = QHBoxLayout()
         metadata_controls.addWidget(QLabel("BPM:"))
         metadata_controls.addWidget(self.bpm_input)
@@ -1532,6 +1538,21 @@ class SongEditorPage(QWidget):
         self.database.replace_sections(self.song_id, list(zip(names[: len(positions)], positions)))
         self.load_song(self.song_id)
         QMessageBox.information(self, "Sugestões criadas", "As seções foram sugeridas. Arraste as linhas na timeline para corrigir os tempos.")
+
+    def open_chordify_login_window(self) -> None:
+        try:
+            profile = open_chordify_login()
+        except Exception as exc:
+            QMessageBox.critical(self, "Chordify", f"Não foi possível abrir o Chrome:\n{exc}")
+            return
+        QMessageBox.information(
+            self,
+            "Login do Chordify",
+            "Faça login no Chordify (e resolva a verificação do Cloudflare) na janela "
+            "do Chrome que foi aberta.\n\nDepois FECHE essa janela e clique em "
+            "'Buscar BPM, tom e cifras'.\n\n"
+            f"Perfil: {profile}",
+        )
 
     def fetch_chordify_metadata(self) -> None:
         if self.song_id is None:
