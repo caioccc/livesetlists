@@ -175,8 +175,22 @@ class SyncServer:
         connection = self._connect()
         try:
             self._ensure_sync_ids(connection)
+            selected_setlists = connection.execute(
+                """
+                SELECT sl.id, sl.sync_id, sl.name, sl.notes
+                FROM sync_setlists ss
+                JOIN setlists sl ON sl.id = ss.setlist_id
+                ORDER BY sl.name COLLATE NOCASE
+                """
+            ).fetchall()
             songs = connection.execute(
-                "SELECT * FROM songs ORDER BY title COLLATE NOCASE"
+                """
+                SELECT DISTINCT s.*
+                FROM songs s
+                JOIN setlist_songs members ON members.song_id = s.id
+                JOIN sync_setlists selected ON selected.setlist_id = members.setlist_id
+                ORDER BY s.title COLLATE NOCASE
+                """
             ).fetchall()
             sections: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for row in connection.execute(
@@ -207,9 +221,12 @@ class SyncServer:
                 )
 
             payload_songs = []
+            unavailable_songs = []
             for song in songs:
                 sync_id = song["sync_id"]
                 size, sha256, available = self._fingerprint(sync_id, song["file_path"])
+                if not available:
+                    unavailable_songs.append(song["title"])
                 payload_songs.append(
                     {
                         "sync_id": sync_id,
@@ -232,9 +249,6 @@ class SyncServer:
                     }
                 )
 
-            setlists = connection.execute(
-                "SELECT id, sync_id, name, notes FROM setlists ORDER BY name COLLATE NOCASE"
-            ).fetchall()
             members: dict[int, list[dict[str, Any]]] = defaultdict(list)
             for row in connection.execute(
                 """
@@ -255,7 +269,7 @@ class SyncServer:
                     "notes": row["notes"] or "",
                     "items": members[row["id"]],
                 }
-                for row in setlists
+                for row in selected_setlists
             ]
             return {
                 "format": FORMAT,
@@ -265,6 +279,7 @@ class SyncServer:
                 "generated_at": datetime.datetime.now().astimezone().isoformat(),
                 "songs": payload_songs,
                 "setlists": payload_setlists,
+                "unavailable_songs": unavailable_songs,
             }
         finally:
             connection.close()

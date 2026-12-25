@@ -77,7 +77,10 @@ APP_DIR = Path.home() / ".live-setlists"
 APP_DIR.mkdir(parents=True, exist_ok=True)
 DATABASE_PATH = APP_DIR / "live-setlists.sqlite3"
 API_URL = os.getenv("YOUTUBE_API_URL", "http://localhost:8000").rstrip("/")
-DOWNLOADS_DIR = Path(os.getenv("YOUTUBE_DOWNLOADS_DIR", Path.cwd() / "downloads" / "mp3"))
+PROJECT_DOWNLOADS_DIR = Path(__file__).resolve().parents[1] / "downloads" / "mp3"
+if getattr(sys, "_MEIPASS", None):
+    PROJECT_DOWNLOADS_DIR = Path(sys.executable).resolve().parents[2] / "downloads" / "mp3"
+DOWNLOADS_DIR = Path(os.getenv("YOUTUBE_DOWNLOADS_DIR") or PROJECT_DOWNLOADS_DIR)
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -238,6 +241,9 @@ class Database:
                 position INTEGER NOT NULL,
                 PRIMARY KEY (setlist_id, song_id)
             );
+            CREATE TABLE IF NOT EXISTS sync_setlists (
+                setlist_id INTEGER PRIMARY KEY REFERENCES setlists(id) ON DELETE CASCADE
+            );
             """
         )
         song_columns = {
@@ -279,10 +285,70 @@ class Database:
                 "UPDATE setlists SET sync_id = ? WHERE id = ?",
                 (str(uuid.uuid4()), row["id"]),
             )
+        self.connection.execute(
+            """
+            DELETE FROM performance_events
+            WHERE run_id IN (
+                SELECT id FROM performance_runs
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM setlist_songs
+                    WHERE setlist_songs.setlist_id = performance_runs.setlist_id
+                )
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            DELETE FROM performance_runs
+            WHERE NOT EXISTS (
+                SELECT 1 FROM setlist_songs
+                WHERE setlist_songs.setlist_id = performance_runs.setlist_id
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            DELETE FROM setlists
+            WHERE NOT EXISTS (
+                SELECT 1 FROM setlist_songs WHERE setlist_songs.setlist_id = setlists.id
+            )
+            """
+        )
         self.connection.commit()
+        self.scan_downloads()
 
     def songs(self) -> list[sqlite3.Row]:
         return self.connection.execute("SELECT * FROM songs ORDER BY title COLLATE NOCASE").fetchall()
+
+    def scan_downloads(self) -> int:
+        imported = 0
+        paths = sorted(DOWNLOADS_DIR.glob("*.mp3"))
+        by_name = {path.name.casefold(): path for path in paths}
+        by_video_id = {
+            video_id: path
+            for path in paths
+            if (video_id := youtube_id_from_filename(path.name))
+        }
+        for row in self.connection.execute(
+            "SELECT id, file_path, youtube_id FROM songs WHERE file_path IS NOT NULL"
+        ).fetchall():
+            current = Path(row["file_path"])
+            replacement = by_name.get(current.name.casefold()) or by_video_id.get(
+                (row["youtube_id"] or "").strip()
+            )
+            if replacement and not current.is_file() and replacement != current:
+                self.connection.execute(
+                    "UPDATE songs SET file_path = ?, sync_id = ? WHERE id = ?",
+                    (str(replacement), sync_id_for_file(str(replacement)), row["id"]),
+                )
+        for path in paths:
+            if not self.connection.execute(
+                "SELECT 1 FROM songs WHERE file_path = ?", (str(path),)
+            ).fetchone():
+                self.import_song(str(path))
+                imported += 1
+        self.connection.commit()
+        return imported
 
     def song(self, song_id: int) -> sqlite3.Row | None:
         return self.connection.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
@@ -292,6 +358,19 @@ class Database:
         if not ids:
             return 0
         placeholders = ",".join("?" for _ in ids)
+        associated = self.connection.execute(
+            f"""
+            SELECT DISTINCT setlists.name
+            FROM setlists
+            JOIN setlist_songs ON setlist_songs.setlist_id = setlists.id
+            WHERE setlist_songs.song_id IN ({placeholders})
+            ORDER BY setlists.name COLLATE NOCASE
+            """,
+            ids,
+        ).fetchall()
+        if associated:
+            names = ", ".join(row["name"] for row in associated)
+            raise ValueError(f"Remova primeiro as setlists associadas: {names}.")
         self.connection.execute(
             f"DELETE FROM performance_events WHERE song_id IN ({placeholders})",
             ids,
@@ -491,6 +570,32 @@ class Database:
     def setlists(self) -> list[sqlite3.Row]:
         return self.connection.execute("SELECT * FROM setlists ORDER BY name COLLATE NOCASE").fetchall()
 
+    def synchronized_setlist_ids(self) -> set[int]:
+        return {
+            int(row["setlist_id"])
+            for row in self.connection.execute("SELECT setlist_id FROM sync_setlists").fetchall()
+        }
+
+    def synchronized_songs_missing_audio(self) -> list[sqlite3.Row]:
+        return self.connection.execute(
+            """
+            SELECT DISTINCT s.title, s.file_path
+            FROM songs s
+            JOIN setlist_songs members ON members.song_id = s.id
+            JOIN sync_setlists selected ON selected.setlist_id = members.setlist_id
+            ORDER BY s.title COLLATE NOCASE
+            """
+        ).fetchall()
+
+    def set_setlist_synchronized(self, setlist_id: int, synchronized: bool) -> None:
+        if synchronized:
+            self.connection.execute(
+                "INSERT OR IGNORE INTO sync_setlists (setlist_id) VALUES (?)", (setlist_id,)
+            )
+        else:
+            self.connection.execute("DELETE FROM sync_setlists WHERE setlist_id = ?", (setlist_id,))
+        self.connection.commit()
+
     def create_setlist(self, name: str) -> int:
         cursor = self.connection.execute(
             "INSERT INTO setlists (name, sync_id) VALUES (?, ?)",
@@ -502,6 +607,12 @@ class Database:
     def delete_setlist(self, setlist_id: int) -> None:
         self.connection.execute("DELETE FROM setlists WHERE id = ?", (setlist_id,))
         self.connection.commit()
+
+    def setlist_song_count(self, setlist_id: int) -> int:
+        row = self.connection.execute(
+            "SELECT COUNT(*) AS count FROM setlist_songs WHERE setlist_id = ?", (setlist_id,)
+        ).fetchone()
+        return int(row["count"] or 0)
 
     def rename_setlist(self, setlist_id: int, name: str) -> None:
         self.connection.execute("UPDATE setlists SET name = ? WHERE id = ?", (name, setlist_id))
@@ -1057,21 +1168,24 @@ class LibraryPage(QWidget):
         self.table.selectionModel().selectionChanged.connect(self.update_remove_button)
         self.import_button = QPushButton("Importar MP3")
         self.import_button.clicked.connect(self.import_mp3)
+        self.redownload_button = QPushButton("Baixar novamente")
+        self.redownload_button.clicked.connect(self.redownload_selected)
+        self.redownload_button.setEnabled(False)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
         self.refresh_button = QPushButton("Atualizar")
         self.refresh_button.clicked.connect(self.reload)
-        self.remove_button = QPushButton("Remover selecionadas")
-        self.remove_button.clicked.connect(self.remove_selected)
-        self.remove_button.setEnabled(False)
         self.sync_button = QPushButton("Sincronizar tablet")
         self.sync_button.clicked.connect(self.sync_requested.emit)
         buttons = QHBoxLayout()
         buttons.addWidget(self.import_button)
+        buttons.addWidget(self.redownload_button)
         buttons.addWidget(self.refresh_button)
-        buttons.addWidget(self.remove_button)
         buttons.addWidget(self.sync_button)
         buttons.addStretch()
         layout = QVBoxLayout(self)
         layout.addLayout(buttons)
+        layout.addWidget(self.status_label)
         layout.addWidget(QLabel("Biblioteca — dê duplo clique para editar marcadores"))
         layout.addWidget(self.table)
 
@@ -1088,7 +1202,66 @@ class LibraryPage(QWidget):
         ]
 
     def update_remove_button(self, *_: object) -> None:
-        self.remove_button.setEnabled(bool(self.selected_song_ids()))
+        selected = self.selected_song_ids()
+        self.redownload_button.setEnabled(len(selected) == 1)
+
+    def redownload_selected(self) -> None:
+        song_ids = self.selected_song_ids()
+        if len(song_ids) != 1:
+            return
+        song = self.database.song(song_ids[0])
+        if not song:
+            return
+        video_id = (song["youtube_id"] or "").strip()
+        if not video_id:
+            QMessageBox.warning(
+                self,
+                "Link do YouTube não encontrado",
+                "Esta música não possui um link do YouTube salvo. "
+                "Use a aba 'Buscar e baixar' para baixá-la novamente.",
+            )
+            return
+        self.redownload_button.setEnabled(False)
+        self.status_label.setText(f"Baixando novamente: {song['title']}")
+        self.redownload_thread = QThread(self)
+        self.redownload_worker = DownloadWorker(
+            [
+                {
+                    "video_id": video_id,
+                    "title": song["title"],
+                    "channel": song["artist"] or "",
+                    "duration": (song["duration_ms"] or 0) / 1000,
+                    "thumbnail": song["thumbnail"] or "",
+                }
+            ]
+        )
+        self.redownload_worker.moveToThread(self.redownload_thread)
+        self.redownload_thread.started.connect(self.redownload_worker.run)
+        self.redownload_worker.progress.connect(
+            lambda status: self.status_label.setText(
+                f"Baixando novamente: {status.get('completed', 0)}/{status.get('total', 0)}"
+            )
+        )
+        self.redownload_worker.failed.connect(self.redownload_failed)
+        self.redownload_worker.finished.connect(self.redownload_finished)
+        self.redownload_worker.finished.connect(self.redownload_thread.quit)
+        self.redownload_worker.failed.connect(self.redownload_thread.quit)
+        self.redownload_thread.finished.connect(self.redownload_thread.deleteLater)
+        self.redownload_thread.start()
+
+    def redownload_failed(self, message: str) -> None:
+        self.redownload_button.setEnabled(True)
+        self.status_label.setText(f"Falha ao baixar novamente: {message}")
+
+    def redownload_finished(self, _: dict[str, Any]) -> None:
+        imported = self.database.scan_downloads()
+        self.reload()
+        self.status_label.setText(
+            "Download concluído."
+            if imported == 0
+            else f"Download concluído. {imported} música(s) atualizada(s) na biblioteca."
+        )
+        self.redownload_button.setEnabled(True)
 
     def import_mp3(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Importar músicas", "", "Áudio (*.mp3 *.wav *.m4a *.ogg)")
@@ -1097,29 +1270,11 @@ class LibraryPage(QWidget):
         self.reload()
 
     def remove_selected(self) -> None:
-        song_ids = self.selected_song_ids()
-        if not song_ids:
-            return
-        titles = []
-        for song_id in song_ids:
-            song = self.database.song(song_id)
-            if song:
-                titles.append(song["title"])
-        preview = "\n".join(titles[:8])
-        if len(titles) > 8:
-            preview += f"\n... e mais {len(titles) - 8}"
-        answer = QMessageBox.question(
+        QMessageBox.information(
             self,
-            "Remover da biblioteca",
-            f"Remover {len(song_ids)} música(s) da biblioteca?\n\n{preview}\n\n"
-            "Os arquivos de áudio não serão apagados. O conteúdo já sincronizado no tablet permanece.",
+            "Biblioteca permanente",
+            "As músicas baixadas fazem parte da biblioteca permanente e não podem ser removidas.",
         )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        removed = self.database.delete_songs(song_ids)
-        self.reload()
-        self.songs_removed.emit(song_ids)
-        QMessageBox.information(self, "Biblioteca", f"{removed} música(s) removida(s) da biblioteca.")
 
 
 def qr_pixmap(text: str, size: int = 280) -> QPixmap | None:
@@ -1203,6 +1358,71 @@ class SyncDialog(QDialog):
         self.server.regenerate_token()
         self.token_input.setText(self.server.token)
         self.refresh()
+
+
+class SyncPage(QWidget):
+    sync_requested = Signal()
+
+    def __init__(self, database: Database) -> None:
+        super().__init__()
+        self.database = database
+        self.list_widget = QListWidget()
+        self.list_widget.itemChanged.connect(self.update_selection)
+        self.status_label = QLabel()
+        self.status_label.setWordWrap(True)
+        self.sync_button = QPushButton("Sincronizar tablet")
+        self.sync_button.clicked.connect(self.sync_requested.emit)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Lista de sincronização"))
+        layout.addWidget(
+            QLabel(
+                "Selecione as setlists que devem existir no tablet. "
+                "A biblioteca do desktop permanece completa e nunca é apagada."
+            )
+        )
+        layout.addWidget(self.list_widget)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.sync_button)
+        self.refresh()
+
+    def refresh(self) -> None:
+        selected = self.database.synchronized_setlist_ids()
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        for row in self.database.setlists():
+            item = QListWidgetItem(row["name"])
+            item.setData(Qt.ItemDataRole.UserRole, row["id"])
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(
+                Qt.CheckState.Checked if row["id"] in selected else Qt.CheckState.Unchecked
+            )
+            self.list_widget.addItem(item)
+        self.list_widget.blockSignals(False)
+        missing = [
+            row["title"]
+            for row in self.database.synchronized_songs_missing_audio()
+            if not Path(row["file_path"]).is_file()
+        ]
+        if missing:
+            preview = "\n".join(f"• {title}" for title in missing[:6])
+            if len(missing) > 6:
+                preview += f"\n• ... e mais {len(missing) - 6}"
+            self.status_label.setText(
+                "Atenção: estas músicas não têm áudio disponível no computador. "
+                "Baixe-as novamente ou importe os MP3 antes de sincronizar:\n" + preview
+            )
+            self.status_label.setStyleSheet("color: #b91c1c;")
+        else:
+            self.status_label.setText(
+                "O tablet receberá somente as setlists marcadas e suas músicas/áudios."
+            )
+            self.status_label.setStyleSheet("")
+
+    def update_selection(self, item: QListWidgetItem) -> None:
+        setlist_id = int(item.data(Qt.ItemDataRole.UserRole))
+        self.database.set_setlist_synchronized(
+            setlist_id, item.checkState() == Qt.CheckState.Checked
+        )
 
 
 class SongEditorPage(QWidget):
@@ -1715,7 +1935,19 @@ class SetlistPage(QWidget):
 
     def delete_setlist(self) -> None:
         if self.setlists.currentItem():
-            self.database.delete_setlist(self.setlists.currentItem().data(Qt.ItemDataRole.UserRole))
+            setlist_id = int(self.setlists.currentItem().data(Qt.ItemDataRole.UserRole))
+            setlist_name = self.setlists.currentItem().text()
+            song_count = self.database.setlist_song_count(setlist_id)
+            if song_count:
+                answer = QMessageBox.question(
+                    self,
+                    "Remover setlist",
+                    f"A setlist '{setlist_name}' possui {song_count} música(s).\n"
+                    "Remover a setlist e liberar essas músicas para a biblioteca?",
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+            self.database.delete_setlist(setlist_id)
             self.refresh()
             self.setlist_changed.emit()
 
@@ -2859,8 +3091,8 @@ class MainWindow(QMainWindow):
         screen = QGuiApplication.primaryScreen()
         available_geometry = screen.availableGeometry() if screen else None
         if available_geometry:
-            default_width = max(320, available_geometry.width() // 4)
-            default_height = available_geometry.height()
+            default_width = max(320, available_geometry.width() // 2)
+            default_height = max(480, int(available_geometry.height() * 0.8))
             self.resize(default_width, default_height)
         else:
             self.resize(480, 700)
@@ -2881,6 +3113,7 @@ class MainWindow(QMainWindow):
         self.library = LibraryPage(self.database)
         self.editor = SongEditorPage(self.database)
         self.setlists = SetlistPage(self.database)
+        self.sync = SyncPage(self.database)
         self.live = LivePage(self.database)
         self.fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F11), self)
         self.fullscreen_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -2888,15 +3121,16 @@ class MainWindow(QMainWindow):
         self.fullscreen = False
         self.library.song_selected.connect(self.editor.load_song)
         self.library.sync_requested.connect(self.open_sync_dialog)
-        self.library.songs_removed.connect(self.on_songs_removed)
+        self.sync.sync_requested.connect(self.open_sync_dialog)
         self.editor.metadata_saved.connect(self.live.refresh_song_metadata)
-        self.search.song_downloaded.connect(self.library.reload)
-        self.setlists.setlist_changed.connect(self.live.refresh_setlists)
+        self.search.song_downloaded.connect(self.on_songs_downloaded)
+        self.setlists.setlist_changed.connect(self.on_setlists_changed)
         tabs = ResponsiveTabWidget()
         tabs.addTab(self.search, "Buscar e baixar")
         tabs.addTab(self.library, "Biblioteca")
         tabs.addTab(self.editor, "Marcadores")
         tabs.addTab(self.setlists, "Setlists")
+        tabs.addTab(self.sync, "Sincronização")
         tabs.addTab(self.live, "Ao vivo")
         tabs.tabBar().setUsesScrollButtons(True)
         tabs.tabBar().setExpanding(False)
@@ -2920,6 +3154,14 @@ class MainWindow(QMainWindow):
         if self.editor.song_id in song_ids:
             self.editor.clear_song()
         self.setlists.refresh()
+        self.live.refresh_setlists()
+
+    def on_songs_downloaded(self) -> None:
+        self.database.scan_downloads()
+        self.library.reload()
+
+    def on_setlists_changed(self) -> None:
+        self.sync.refresh()
         self.live.refresh_setlists()
 
     def closeEvent(self, event) -> None:
