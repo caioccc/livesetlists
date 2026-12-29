@@ -1,0 +1,2756 @@
+diff --git a/app.py b/app.py
+index 23841ea..14040ab 100644
+--- a/app.py
++++ b/app.py
+@@ -66,6 +66,13 @@ try:
+ except ImportError:
+     from chordify_client import fetch_chordify, open_chordify_login, youtube_id_from_filename
+ 
++try:
++    from .common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address
++    from .live_page import LivePage
++except ImportError:
++    from common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address
++    from live_page import LivePage
++
+ try:
+     from .sync_server import SyncServer
+ except ImportError:
+@@ -87,143 +94,11 @@ DOWNLOADS_DIR = Path(os.getenv("YOUTUBE_DOWNLOADS_DIR") or PROJECT_DOWNLOADS_DIR
+ DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
+ 
+ 
+-def application_asset(name: str) -> Path:
+-    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
+-    return bundle_root / "assets" / name
+-
+-SECTION_COLORS = {
+-    "intro": "#2563eb",
+-    "verso": "#16a34a",
+-    "pré-refrão": "#ca8a04",
+-    "pre-refrão": "#ca8a04",
+-    "pre refrao": "#ca8a04",
+-    "refrão": "#dc2626",
+-    "refrao": "#dc2626",
+-    "ponte": "#9333ea",
+-    "final": "#475569",
+-    "interlúdio": "#0891b2",
+-    "interludio": "#0891b2",
+-}
+-
+-
+-def section_color(name: str) -> str:
+-    normalized = name.strip().casefold()
+-    for key, color in SECTION_COLORS.items():
+-        if key in normalized:
+-            return color
+-    return "#64748b"
+-
+-
+-def format_time(milliseconds: int) -> str:
+-    total_seconds = max(0, milliseconds) // 1000
+-    return f"{total_seconds // 60}:{total_seconds % 60:02d}"
+-
+-
+-def build_default_thumbnail(title: str, width: int = 320, height: int = 180) -> QPixmap:
+-    pixmap = QPixmap(width, height)
+-    pixmap.fill(QColor("#27272a"))
+-    painter = QPainter(pixmap)
+-    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+-    painter.setPen(QColor("#3f3f46"))
+-    painter.drawRect(0, 0, width - 1, height - 1)
+-    painter.setPen(QColor("#fafafa"))
+-    font = QFont()
+-    font.setPointSize(13)
+-    font.setBold(True)
+-    painter.setFont(font)
+-    display_text = (title or "SEM TÍTULO").strip().upper()
+-    painter.drawText(
+-        pixmap.rect().adjusted(16, 12, -16, -12),
+-        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+-        display_text,
+-    )
+-    painter.end()
+-    return pixmap
+-
+-
+-def song_thumbnail_pixmap(
+-    title: str,
+-    thumbnail_path: str | None = None,
+-    width: int = 320,
+-    height: int = 180,
+-) -> QPixmap:
+-    if thumbnail_path:
+-        path = Path(thumbnail_path)
+-        if path.exists():
+-            loaded = QPixmap(str(path))
+-            if not loaded.isNull():
+-                return loaded.scaled(
+-                    width,
+-                    height,
+-                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+-                    Qt.TransformationMode.SmoothTransformation,
+-                )
+-    return build_default_thumbnail(title, width, height)
+-
+-
+ def sync_id_for_file(file_path: str) -> str:
+     name = Path(file_path).name.strip().casefold()
+     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"live-setlists:{name}"))
+ 
+ 
+-def metronome_click_path() -> Path:
+-    return application_asset("Click Tracks/New Click -  Cowbell-quarter.wav")
+-
+-
+-def local_ip_address() -> str:
+-    try:
+-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+-            probe.connect(("8.8.8.8", 80))
+-            return probe.getsockname()[0]
+-    except OSError:
+-        try:
+-            return socket.gethostbyname(socket.gethostname())
+-        except OSError:
+-            return "127.0.0.1"
+-
+-
+-def pad_asset_path(musical_key: str) -> Path | None:
+-    root = musical_key.strip().casefold().replace("♯", "#").replace("♭", "b")
+-    root = root.split("/")[0].replace("major", "").replace("minor", "").strip()
+-    aliases = {"c#": "csus", "db": "csus", "d#": "dsus", "eb": "dsus", "f#": "fsus", "gb": "fsus", "g#": "gsus", "ab": "gsus", "a#": "asus", "bb": "asus"}
+-    filename = aliases.get(root, root)
+-    candidate = application_asset(f"Pads/{filename}.m4a")
+-    return candidate if candidate.exists() else None
+-
+-
+-CHROMATIC_NOTES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+-NOTE_ALIASES = {"Db": "C#", "D#": "Eb", "G#": "Ab", "A#": "Bb"}
+-
+-
+-def transpose_chord(chord: str, semitones: int) -> str:
+-    if not chord or chord == "N" or semitones % 12 == 0:
+-        return chord
+-    match = re.match(r"^([A-G](?:#|b)?)(.*)$", chord)
+-    if not match:
+-        return chord
+-    note = NOTE_ALIASES.get(match.group(1), match.group(1))
+-    if note not in CHROMATIC_NOTES:
+-        return chord
+-    index = (CHROMATIC_NOTES.index(note) + semitones) % 12
+-    return CHROMATIC_NOTES[index] + match.group(2)
+-
+-
+-def key_pitch(key: str) -> int | None:
+-    match = re.match(r"^([A-G](?:#|b)?)", (key or "").strip())
+-    if not match:
+-        return None
+-    note = NOTE_ALIASES.get(match.group(1), match.group(1))
+-    return CHROMATIC_NOTES.index(note) if note in CHROMATIC_NOTES else None
+-
+-
+-def key_delta(original_key: str, custom_key: str) -> int:
+-    original_pitch = key_pitch(original_key)
+-    custom_pitch = key_pitch(custom_key)
+-    if original_pitch is None or custom_pitch is None:
+-        return 0
+-    return (custom_pitch - original_pitch + 6) % 12 - 6
+-
+-
+ class Database:
+     def __init__(self, path: Path = DATABASE_PATH) -> None:
+         self.connection = sqlite3.connect(path)
+@@ -1303,78 +1178,11 @@ class MarkerDialog(QDialog):
+         layout.addWidget(buttons)
+ 
+ 
+-class SectionCard(QFrame):
+-    double_clicked = Signal(int)
+-
+-    def __init__(self, start_ms: int, parent: QWidget | None = None) -> None:
+-        super().__init__(parent)
+-        self.start_ms = start_ms
+-        self.setCursor(Qt.CursorShape.PointingHandCursor)
+-
+-    def mouseDoubleClickEvent(self, event) -> None:
+-        self.double_clicked.emit(self.start_ms)
+-        super().mouseDoubleClickEvent(event)
+-
+-
+ class ResponsiveTabWidget(QTabWidget):
+     def minimumSizeHint(self) -> QSize:
+         return QSize(0, 0)
+ 
+ 
+-class CountdownOverlay(QWidget):
+-    finished = Signal()
+-
+-    def __init__(self, parent: QWidget) -> None:
+-        super().__init__(parent)
+-        self.counter = 1
+-        self.timer = QTimer(self)
+-        self.timer.setInterval(800)
+-        self.timer.timeout.connect(self.advance)
+-        self.label = QLabel("1", self)
+-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.label.setStyleSheet(
+-            "QLabel { color: white; font-size: 180px; font-weight: 800; "
+-            "background-color: rgba(15, 23, 42, 225); border-radius: 24px; }"
+-        )
+-        self.setStyleSheet("background-color: rgba(2, 6, 23, 185);")
+-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+-        self.hide()
+-
+-    def set_interval(self, interval_ms: int) -> None:
+-        self.timer.setInterval(interval_ms)
+-
+-    def start(self) -> None:
+-        self.counter = 1
+-        self.label.setText("1")
+-        self.show()
+-        self.raise_()
+-        self.label.setGeometry(
+-            max(0, (self.width() - 320) // 2),
+-            max(0, (self.height() - 240) // 2),
+-            min(320, self.width()),
+-            min(240, self.height()),
+-        )
+-        self.timer.start()
+-
+-    def advance(self) -> None:
+-        if self.counter >= 4:
+-            self.timer.stop()
+-            self.hide()
+-            self.finished.emit()
+-            return
+-        self.counter += 1
+-        self.label.setText(str(self.counter))
+-
+-    def resizeEvent(self, event) -> None:
+-        super().resizeEvent(event)
+-        self.label.setGeometry(
+-            max(0, (self.width() - 320) // 2),
+-            max(0, (self.height() - 240) // 2),
+-            min(320, self.width()),
+-            min(240, self.height()),
+-        )
+-
+-
+ class SongFormDialog(QDialog):
+     """Modal para criar ou editar música (nome, artista, BPM, tom e thumbnail opcional)."""
+ 
+@@ -3498,1073 +3306,6 @@ class SetlistPage(QWidget):
+         layout.addWidget(table)
+         dialog.exec()
+ 
+-class RemoteControlServer:
+-    def __init__(self, controller: "LivePage", host: str = "0.0.0.0", port: int = 8765) -> None:
+-        self.controller = controller
+-        self.server = ThreadingHTTPServer((host, port), self._handler_type())
+-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+-        self.thread.start()
+-
+-    def _handler_type(self):
+-        controller = self.controller
+-
+-        class Handler(BaseHTTPRequestHandler):
+-            def _send(self, payload: dict[str, Any], status: int = 200) -> None:
+-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+-                self.send_response(status)
+-                self.send_header("Content-Type", "application/json; charset=utf-8")
+-                self.send_header("Content-Length", str(len(body)))
+-                self.end_headers()
+-                self.wfile.write(body)
+-
+-            def _send_html(self) -> None:
+-                body = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+-<title>Live Setlists Remote</title><style>
+-body{font:18px system-ui;background:#0f172a;color:#f8fafc;max-width:560px;margin:auto;padding:20px}
+-button{font-size:20px;padding:14px;margin:5px;border:0;border-radius:10px;background:#334155;color:white}
+-#state{padding:16px;background:#1e293b;border-radius:10px;margin-bottom:12px}
+-</style><h1>Live Setlists</h1><div id="state">Carregando...</div>
+-<button onclick="act('previous-song')">Musica anterior</button><button onclick="act('next-song')">Proxima musica</button><br>
+-<button onclick="act('previous-section')">Secao anterior</button><button onclick="act('next-section')">Proxima secao</button><br>
+-<button onclick="act('play')">Play</button><button onclick="act('pause')">Pause</button><button onclick="act('stop')">Stop</button>
+-<script>
+-async function load(){let s=await fetch('/api/state').then(r=>r.json());state.innerHTML='<b>'+ (s.song||'Nenhuma musica')+
+-'<\/b><br>Secao: '+s.section+'<br>Tom: '+(s.key||'—')+' | BPM: '+(s.bpm||'—')+
+-'<br>Tempo: '+Math.floor(s.position_ms/60000)+':'+String(Math.floor(s.position_ms/1000)%60).padStart(2,'0')+
+-'<br>'+ (s.playing?'Tocando':'Parado');}
+-async function act(name){await fetch('/api/'+name,{method:'POST'});load()} load(); setInterval(load,1000);
+-</script>""".encode("utf-8")
+-                self.send_response(200)
+-                self.send_header("Content-Type", "text/html; charset=utf-8")
+-                self.send_header("Content-Length", str(len(body)))
+-                self.end_headers()
+-                self.wfile.write(body)
+-
+-            def do_GET(self) -> None:
+-                if self.path == "/":
+-                    self._send_html()
+-                elif self.path == "/api/state":
+-                    self._send(controller.remote_state())
+-                else:
+-                    self._send({"error": "not_found"}, 404)
+-
+-            def do_POST(self) -> None:
+-                routes = {
+-                    "/api/play": "play",
+-                    "/api/pause": "pause",
+-                    "/api/stop": "stop",
+-                    "/api/next-section": "next-section",
+-                    "/api/previous-section": "previous-section",
+-                    "/api/next-song": "next-song",
+-                    "/api/previous-song": "previous-song",
+-                }
+-                action = routes.get(self.path)
+-                if action is None:
+-                    self._send({"error": "not_found"}, 404)
+-                    return
+-                controller.remote_action.emit(action)
+-                self._send(controller.remote_state())
+-
+-            def log_message(self, *_: object) -> None:
+-                return
+-
+-        return Handler
+-
+-    def close(self) -> None:
+-        self.server.shutdown()
+-        self.server.server_close()
+-
+-
+-class LivePage(QWidget):
+-    remote_action = Signal(str)
+-
+-    def __init__(self, database: Database) -> None:
+-        super().__init__()
+-        self.database = database
+-        self.player = QMediaPlayer()
+-        self.audio_output = QAudioOutput()
+-        self.player.setAudioOutput(self.audio_output)
+-        self.current_songs: list[sqlite3.Row] = []
+-        self.current_index = -1
+-        self.current_sections: list[sqlite3.Row] = []
+-        self.current_chords: list[sqlite3.Row] = []
+-        self.transpose_steps = 0
+-        self.song_key_delta = 0
+-        self.original_key = ""
+-        self.custom_key = ""
+-        self.last_horizontal_key = 0.0
+-        self.current_position_ms = 0
+-        self.current_section_title = "Nenhuma seção"
+-        self.section_alert = False
+-        self.loop_section = False
+-        self.remote_song_title: str | None = None
+-        self.remote_bpm: int | None = None
+-        self.live_bpm: float | None = None
+-        self.remote_playing = False
+-        self.countdown_active = False
+-        self.countin_voice_enabled = True
+-        self.countin_audio_index = 0
+-        self.countin_audio_player = QMediaPlayer(self)
+-        self.countin_audio_output = QAudioOutput(self)
+-        self.countin_audio_player.setAudioOutput(self.countin_audio_output)
+-        self.countin_audio_timer = QTimer(self)
+-        self.countin_audio_timer.setInterval(800)
+-        self.countin_audio_timer.timeout.connect(self.play_next_countin_voice)
+-        self.performance_run_id: int | None = None
+-        self.performance_event_id: int | None = None
+-        self.performance_started_ms = 0
+-        self.performance_event_started_ms = 0
+-        self.metronome_on = False
+-        self.metronome_muted = False
+-        self.metronome_volume = 100
+-        self.metronome_sounds = []
+-        click_source = QUrl.fromLocalFile(str(metronome_click_path()))
+-        for _ in range(4):
+-            sound = QSoundEffect(self)
+-            sound.setSource(click_source)
+-            sound.setLoopCount(1)
+-            sound.setVolume(self.metronome_volume / 100)
+-            self.metronome_sounds.append(sound)
+-        self.metronome_sound_index = 0
+-        self.metronome_timer = QTimer(self)
+-        self.metronome_timer.timeout.connect(self.metronome_tick)
+-        self.setlist_combo = QComboBox()
+-        self.setlist_combo.setPlaceholderText("Selecione uma setlist")
+-        self.repertoire = QListWidget()
+-        self.repertoire_toggle = QPushButton("Músicas")
+-        self.repertoire_toggle.clicked.connect(self.toggle_repertoire)
+-        self.repertoire_toggle.setVisible(True)
+-        self.compact_mode = False
+-        self.current_label = QLabel("ATUAL: —")
+-        self.current_label.setStyleSheet("font-weight: 700; font-size: 16px;")
+-        self.current_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+-        self.current_label.setWordWrap(False)
+-        self.current_title = "—"
+-        self.marquee_offset = 0
+-        self.sections = QListWidget()
+-        self.sections.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+-        self.key_label = QLabel("Tom: —")
+-        self.bpm_label = QLabel("BPM: —")
+-        self.setlist_total_label = QLabel("Duração da setlist: 0:00")
+-        self.remote_label = QLabel(f"Controle remoto: http://{local_ip_address()}:8765")
+-        self.remote_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+-        self.stage_notes = QLabel("Notas: —")
+-        self.stage_notes.setWordWrap(True)
+-        self.stage_notes.setStyleSheet("color: #fbbf24; font-weight: 600;")
+-        self.metronome_indicator = QLabel("●")
+-        self.metronome_indicator.setFixedSize(24, 24)
+-        self.metronome_indicator.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.metronome_indicator.setStyleSheet("color: #475569; font-size: 22px;")
+-        self.metronome_volume_label = QLabel("Click 100%")
+-        self.metronome_volume_slider = QSlider(Qt.Orientation.Horizontal)
+-        self.metronome_volume_slider.setRange(0, 100)
+-        self.metronome_volume_slider.setValue(self.metronome_volume)
+-        self.metronome_volume_slider.setFixedWidth(82)
+-        self.bpm_down = QPushButton("BPM −")
+-        self.bpm_up = QPushButton("BPM +")
+-        for button, tooltip in (
+-            (self.bpm_down, "Diminuir andamento em 1 BPM"),
+-            (self.bpm_up, "Aumentar andamento em 1 BPM"),
+-        ):
+-            button.setFixedSize(58, 30)
+-            button.setToolTip(tooltip)
+-        self.bpm_down.clicked.connect(lambda: self.change_live_bpm(-1))
+-        self.bpm_up.clicked.connect(lambda: self.change_live_bpm(1))
+-        self.metronome_mute_button = QPushButton()
+-        self.metronome_mute_button.setFixedSize(32, 30)
+-        self.metronome_mute_button.setIcon(
+-            self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume)
+-        )
+-        self.metronome_mute_button.setToolTip("Silenciar click (C)")
+-        self.loop_section_button = QPushButton("Loop seção")
+-        self.loop_section_button.setCheckable(True)
+-        self.loop_section_button.setToolTip("Repetir a seção atual")
+-        self.voice_countin_check = QCheckBox("Contagem falada")
+-        self.voice_countin_check.setChecked(True)
+-        self.voice_countin_check.toggled.connect(self.set_countin_voice_enabled)
+-        self.pad_player = QMediaPlayer(self)
+-        self.pad_output = QAudioOutput(self)
+-        self.pad_player.setAudioOutput(self.pad_output)
+-        self.pad_player.setLoops(QMediaPlayer.Loops.Infinite)
+-        self.pad_output.setVolume(0.50)
+-        self.pad_muted = False
+-        self.pad_active = True
+-        self.pad_button = QPushButton("Pad ativo")
+-        self.pad_button.setCheckable(True)
+-        self.pad_button.setChecked(True)
+-        self.pad_button.toggled.connect(self.set_pad_active)
+-        self.pad_volume_slider = QSlider(Qt.Orientation.Horizontal)
+-        self.pad_volume_slider.setRange(0, 100)
+-        self.pad_volume_slider.setValue(50)
+-        self.pad_volume_slider.setFixedWidth(82)
+-        self.pad_volume_label = QLabel("Pad 50%")
+-        self.pad_mute_button = QPushButton()
+-        self.pad_mute_button.setFixedSize(32, 30)
+-        self.pad_mute_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume))
+-        self.pad_mute_button.setToolTip("Silenciar pad (P)")
+-        self.pad_volume_slider.valueChanged.connect(self.set_pad_volume)
+-        self.pad_mute_button.clicked.connect(self.toggle_pad_mute)
+-        self.chord_current = QLabel("—")
+-        self.chord_current.setStyleSheet("font-size: 30px; font-weight: 700;")
+-        self.chord_next_label = QLabel("Próximas:")
+-        self.chord_next_chips = QHBoxLayout()
+-        self.chord_next_chips.setSpacing(6)
+-        self.chord_next_chips.setAlignment(Qt.AlignmentFlag.AlignLeft)
+-        self.chord_next_container = QWidget()
+-        self.chord_next_container.setLayout(self.chord_next_chips)
+-        self.transpose_down = QPushButton("Tom −")
+-        self.transpose_up = QPushButton("Tom +")
+-        self.transpose_label = QLabel("Transposição: 0")
+-        self.transpose_down.clicked.connect(lambda: self.change_transposition(-1))
+-        self.transpose_up.clicked.connect(lambda: self.change_transposition(1))
+-        chord_block = QFrame()
+-        chord_block.setStyleSheet("QFrame { background-color: #1e293b; border-radius: 8px; } QLabel { color: #f8fafc; }")
+-        chord_layout = QVBoxLayout(chord_block)
+-        chord_header = QHBoxLayout()
+-        chord_header.addWidget(self.key_label)
+-        chord_header.addWidget(self.bpm_label)
+-        chord_header.addWidget(self.metronome_indicator)
+-        chord_header.addWidget(self.metronome_volume_label)
+-        chord_header.addWidget(self.bpm_down)
+-        chord_header.addWidget(self.metronome_volume_slider)
+-        chord_header.addWidget(self.bpm_up)
+-        chord_header.addWidget(self.metronome_mute_button)
+-        chord_header.addWidget(self.pad_button)
+-        chord_header.addWidget(self.pad_volume_label)
+-        chord_header.addWidget(self.pad_volume_slider)
+-        chord_header.addWidget(self.pad_mute_button)
+-        chord_header.addStretch()
+-        chord_header.addWidget(self.transpose_down)
+-        chord_header.addWidget(self.transpose_label)
+-        chord_header.addWidget(self.transpose_up)
+-        chord_layout.addLayout(chord_header)
+-        chord_layout.addWidget(self.chord_current, alignment=Qt.AlignmentFlag.AlignCenter)
+-        next_chords_layout = QHBoxLayout()
+-        next_chords_layout.addWidget(self.chord_next_label)
+-        next_chords_layout.addWidget(self.chord_next_container, 1)
+-        chord_layout.addLayout(next_chords_layout)
+-        self.time_block = QFrame()
+-        self.time_block.setStyleSheet(
+-            "QFrame { background-color: #0f172a; border-radius: 8px; }"
+-            "QLabel { color: #f8fafc; }"
+-        )
+-        time_layout = QVBoxLayout(self.time_block)
+-        time_layout.setContentsMargins(10, 4, 10, 4)
+-        time_layout.setSpacing(2)
+-        self.time_block.setMinimumHeight(62)
+-        self.time_block.setMaximumHeight(76)
+-        self.elapsed_label = QLabel("0:00")
+-        self.elapsed_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-        self.elapsed_label.setStyleSheet("font-size: 22px; font-weight: 700;")
+-        time_marks = QHBoxLayout()
+-        time_marks.setContentsMargins(0, 0, 0, 0)
+-        time_marks.setSpacing(2)
+-        time_marks.addWidget(QLabel("Início\n0:00"))
+-        time_marks.addStretch()
+-        self.duration_label = QLabel("Fim\n0:00")
+-        self.duration_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+-        time_marks.addWidget(self.duration_label)
+-        time_layout.addWidget(self.elapsed_label)
+-        time_layout.addLayout(time_marks)
+-        self.active_section_index = 0
+-
+-        self.waveform = WaveformWidget()
+-        self.waveform.setMinimumHeight(72)
+-        self.waveform.setMaximumHeight(104)
+-        self.current_section_card = SectionCard(0)
+-        self.current_section_card.double_clicked.connect(lambda _=0, card=self.current_section_card: self.player.setPosition(int(card.property('section_start_ms') or 0)))
+-        self.current_section_card_layout = QVBoxLayout(self.current_section_card)
+-        self.current_section_card_layout.setContentsMargins(16, 10, 16, 10)
+-        self.current_section_card.setMinimumHeight(110)
+-        self.current_section_card.setMaximumHeight(150)
+-        self.current_section_name = QLabel("Nenhuma seção")
+-        self.current_section_name.setStyleSheet("font-size: 20px; font-weight: 700; color: white;")
+-        self.current_section_name.setWordWrap(True)
+-        self.current_section_time = QLabel("")
+-        self.current_section_time.setStyleSheet("color: white;")
+-        self.current_section_card_layout.addWidget(self.current_section_name)
+-        self.current_section_card_layout.addWidget(self.current_section_time)
+-        self.next_section_cards_layout = QHBoxLayout()
+-        self.next_section_cards_layout.setSpacing(8)
+-        self.next_section_cards_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+-        self.section_cards_container = QHBoxLayout()
+-        self.section_cards_container.setSpacing(10)
+-        self.section_cards_container.addWidget(self.current_section_card, 2)
+-        self.section_cards_container.addLayout(self.next_section_cards_layout, 4)
+-        self.section_cards_widget = QWidget()
+-        self.section_cards_widget.setLayout(self.section_cards_container)
+-        self.play = QPushButton()
+-        self.pause = QPushButton()
+-        self.stop = QPushButton()
+-        self.play.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPlay))
+-        self.pause.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaPause))
+-        self.stop.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaStop))
+-        for button, tooltip in (
+-            (self.play, "Play"),
+-            (self.pause, "Pause"),
+-            (self.stop, "Stop"),
+-        ):
+-            button.setToolTip(tooltip)
+-            button.setFixedSize(36, 32)
+-        self.previous = QPushButton("← Música")
+-        self.next = QPushButton("Música →")
+-        self.volume_label = QLabel("Volume: 0%")
+-        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+-        self.volume_slider.setRange(0, 100)
+-        self.volume_slider.setValue(0)
+-        self.mute_button = QPushButton()
+-        self.mute_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted))
+-        self.mute_button.setToolTip("Ativar som")
+-        self.mute_button.setFixedSize(36, 32)
+-        self.audio_output.setVolume(0.0)
+-        self.audio_output.setMuted(True)
+-        self.setlist_combo.currentIndexChanged.connect(self.load_setlist)
+-        self.repertoire.currentRowChanged.connect(self.select_song)
+-        self.sections.itemDoubleClicked.connect(
+-            lambda item: self.player.setPosition(item.data(Qt.ItemDataRole.UserRole))
+-        )
+-        self.play.clicked.connect(self.start_playback)
+-        self.pause.clicked.connect(self.player.pause)
+-        self.stop.clicked.connect(self.player.stop)
+-        self.previous.clicked.connect(lambda: self.select_song(max(0, self.current_index - 1)))
+-        self.next.clicked.connect(lambda: self.select_song(min(len(self.current_songs) - 1, self.current_index + 1)))
+-        self.volume_slider.valueChanged.connect(self.set_volume)
+-        self.mute_button.clicked.connect(self.toggle_mute)
+-        self.metronome_volume_slider.valueChanged.connect(self.set_metronome_volume)
+-        self.metronome_mute_button.clicked.connect(self.toggle_metronome_mute)
+-        self.loop_section_button.toggled.connect(self.set_loop_section)
+-        self.player.positionChanged.connect(self.on_position_changed)
+-        self.player.playbackStateChanged.connect(self.on_playback_state_changed)
+-        self.player.durationChanged.connect(self.on_duration_changed)
+-        self.waveform.position_clicked.connect(self.player.setPosition)
+-        self.position_timer = QTimer(self)
+-        self.position_timer.setInterval(100)
+-        self.position_timer.timeout.connect(lambda: self.on_position_changed(self.player.position()))
+-        self.marquee_timer = QTimer(self)
+-        self.marquee_timer.setInterval(350)
+-        self.marquee_timer.timeout.connect(self.update_marquee)
+-        self.marquee_timer.start()
+-        self.space_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+-        self.space_shortcut.activated.connect(self.toggle_play_pause)
+-        self.up_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Up), self)
+-        self.up_shortcut.activated.connect(lambda: self.navigate_section(-1))
+-        self.down_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Down), self)
+-        self.down_shortcut.activated.connect(lambda: self.navigate_section(1))
+-        self.left_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Left), self)
+-        self.left_shortcut.activated.connect(lambda: self.navigate_song_on_double_press(-1))
+-        self.right_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Right), self)
+-        self.right_shortcut.activated.connect(lambda: self.navigate_song_on_double_press(1))
+-        self.click_shortcut = QShortcut(QKeySequence(Qt.Key.Key_C), self)
+-        self.click_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+-        self.click_shortcut.activated.connect(self.toggle_metronome_mute)
+-        self.pad_shortcut = QShortcut(QKeySequence(Qt.Key.Key_P), self)
+-        self.pad_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
+-        self.pad_shortcut.activated.connect(self.toggle_pad_mute)
+-        self.remote_action.connect(self.handle_remote_action)
+-        self.countdown_overlay = CountdownOverlay(self.window())
+-        self.countdown_overlay.finished.connect(self.finish_countdown)
+-        top = QHBoxLayout()
+-        top.addWidget(QLabel("Setlist:"))
+-        top.addWidget(self.setlist_combo)
+-        controls = QHBoxLayout()
+-        for button in (self.previous, self.play, self.pause, self.stop, self.next):
+-            controls.addWidget(button)
+-        controls.addWidget(self.mute_button)
+-        controls.addWidget(self.volume_label)
+-        controls.addWidget(self.volume_slider, 1)
+-        controls.addWidget(self.loop_section_button)
+-        controls.addWidget(self.voice_countin_check)
+-        side = QVBoxLayout()
+-        side.addWidget(self.sections)
+-        layout = QVBoxLayout(self)
+-        self.main_layout = layout
+-        layout.addLayout(top)
+-        layout.addWidget(self.repertoire_toggle)
+-        layout.addWidget(self.repertoire)
+-        layout.addWidget(self.current_label)
+-        layout.addWidget(self.setlist_total_label)
+-        layout.addWidget(self.remote_label)
+-        layout.addWidget(self.stage_notes)
+-        layout.addWidget(self.time_block)
+-        layout.addWidget(self.waveform)
+-        layout.addLayout(controls)
+-        layout.addWidget(chord_block)
+-        layout.addWidget(self.section_cards_widget)
+-        layout.addLayout(side)
+-        self.refresh_setlists()
+-        self.update_responsive_layout()
+-        self.remote_server: RemoteControlServer | None = None
+-        try:
+-            self.remote_server = RemoteControlServer(self)
+-        except OSError:
+-            self.remote_server = None
+-            self.remote_label.setText("Controle remoto indisponível (porta 8765 ocupada)")
+-
+-    def resizeEvent(self, event) -> None:
+-        super().resizeEvent(event)
+-        self.update_responsive_layout()
+-
+-    def update_responsive_layout(self) -> None:
+-        compact = self.width() <= 450
+-        self.compact_mode = compact
+-        self.repertoire_toggle.setVisible(True)
+-        if compact:
+-            self.repertoire.setVisible(False)
+-            self.sections.setFlow(QListWidget.Flow.LeftToRight)
+-            self.sections.setMaximumHeight(72)
+-            self.time_block.setMaximumHeight(68)
+-            self.waveform.setMaximumHeight(82)
+-            self.volume_label.setVisible(False)
+-            self.volume_slider.setVisible(False)
+-            self.current_label.setStyleSheet("font-weight: 700; font-size: 18px;")
+-        else:
+-            self.repertoire.setVisible(False)
+-            self.sections.setFlow(QListWidget.Flow.TopToBottom)
+-            self.sections.setMaximumHeight(16777215)
+-            self.time_block.setMaximumHeight(76)
+-            self.waveform.setMaximumHeight(104)
+-            self.volume_label.setVisible(True)
+-            self.volume_slider.setVisible(True)
+-            self.current_label.setStyleSheet("font-weight: 700; font-size: 16px;")
+-
+-    def update_marquee(self) -> None:
+-        text = f"ATUAL: {self.current_title}"
+-        if self.compact_mode and len(text) > 30:
+-            self.marquee_offset = (self.marquee_offset + 1) % (len(text) + 5)
+-            padded = text + "     "
+-            rotated = (padded * 2)[self.marquee_offset : self.marquee_offset + 30]
+-            self.current_label.setText(rotated)
+-        else:
+-            self.current_label.setText(text)
+-
+-    def toggle_repertoire(self) -> None:
+-        visible = self.repertoire.isHidden()
+-        self.repertoire.setVisible(visible)
+-        self.repertoire_toggle.setText("Ocultar músicas" if visible else "Músicas")
+-
+-    def toggle_current_section_pulse(self) -> None:
+-        if not self.current_sections:
+-            return
+-        self.pulse_on = not self.pulse_on
+-        self.apply_current_section_style()
+-
+-
+-    def update_section_cards(self) -> None:
+-        while self.next_section_cards_layout.count():
+-            item = self.next_section_cards_layout.takeAt(0)
+-            if item.widget():
+-                item.widget().deleteLater()
+-        sections = self.current_sections
+-        if not sections:
+-            self.current_section_name.setText("Nenhuma seção")
+-            self.current_section_time.setText("")
+-            self.current_section_card.setStyleSheet("QFrame { background-color: #475569; border-radius: 8px; } QLabel { color: white; }")
+-            self.current_section_card.setProperty("section_start_ms", 0)
+-            return
+-        position_ms = self.player.position() if hasattr(self, 'player') else 0
+-        active_index = 0
+-        for idx, section in enumerate(sections):
+-            if position_ms >= int(section["start_ms"]):
+-                active_index = idx
+-            else:
+-                break
+-        self.active_section_index = active_index
+-        active = sections[active_index]
+-        color = section_color(active["name"])
+-        self.current_section_card.setStyleSheet(
+-            f"QFrame {{ background-color: {color}; border: 3px solid #ffffff; border-radius: 8px; }} QLabel {{ color: white; }}"
+-        )
+-        self.current_section_card.setProperty("section_start_ms", int(active["start_ms"]))
+-        self.current_section_name.setText(active["name"])
+-        self.current_section_time.setText(f"Início: {format_time(int(active['start_ms']))}")
+-        for section in sections[active_index + 1 : active_index + 6]:
+-            card = SectionCard(int(section["start_ms"]))
+-            card.double_clicked.connect(self.player.setPosition)
+-            layout_card = QVBoxLayout(card)
+-            layout_card.setContentsMargins(12, 8, 12, 8)
+-            card.setMinimumHeight(90)
+-            card.setMaximumHeight(120)
+-            name = QLabel(section["name"])
+-            name.setStyleSheet("font-weight: 600; color: white;")
+-            name.setWordWrap(True)
+-            time_lbl = QLabel(f"Início: {format_time(int(section['start_ms']))}")
+-            time_lbl.setStyleSheet("color: white;")
+-            layout_card.addWidget(name)
+-            layout_card.addWidget(time_lbl)
+-            c = section_color(section["name"])
+-            card.setStyleSheet(f"QFrame {{ background-color: {c}; border: 1px solid rgba(255,255,255,0.4); border-radius: 8px; }} QLabel {{ color: white; }}")
+-            self.next_section_cards_layout.addWidget(card)
+-    def apply_current_section_style(self) -> None:
+-        try:
+-            self.update_section_cards()
+-        except Exception:
+-            pass
+-        return
+-
+-    def set_volume(self, value: int) -> None:
+-        self.audio_output.setVolume(value / 100)
+-        self.volume_label.setText(f"Volume: {value}%")
+-        if value == 0:
+-            self.audio_output.setMuted(True)
+-            self.mute_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolumeMuted))
+-            self.mute_button.setToolTip("Ativar som")
+-        elif self.audio_output.isMuted():
+-            self.audio_output.setMuted(False)
+-            self.mute_button.setIcon(self.style().standardIcon(QStyle.StandardPixmap.SP_MediaVolume))
+-            self.mute_button.setToolTip("Mute")
+-
+-    def toggle_metronome(self) -> None:
+-        self.metronome_on = True
+-        self.metronome_indicator.setStyleSheet(
+-            "color: #facc15; font-size: 26px; font-weight: 700;"
+-        )
+-        QTimer.singleShot(110, self.clear_metronome_beat)
+-
+-    def clear_metronome_beat(self) -> None:
+-        self.metronome_on = False
+-        color = "#64748b" if self.metronome_muted else "#475569"
+-        self.metronome_indicator.setStyleSheet(f"color: {color}; font-size: 22px;")
+-
+-    def metronome_tick(self) -> None:
+-        self.toggle_metronome()
+-        if not self.metronome_muted and self.metronome_volume > 0:
+-            sound = self.metronome_sounds[self.metronome_sound_index]
+-            sound.play()
+-            self.metronome_sound_index = (self.metronome_sound_index + 1) % len(self.metronome_sounds)
+-
+-    def start_metronome_clock(self) -> None:
+-        if not self.current_songs or self.current_index < 0:
+-            return
+-        song = self.database.song(int(self.current_songs[self.current_index]["id"]))
+-        bpm = song["bpm"] if song else None
+-        if not bpm or bpm <= 0:
+-            self.stop_metronome_clock()
+-            return
+-        self.metronome_timer.setInterval(max(100, int(60000 / float(bpm))))
+-        if not self.metronome_timer.isActive():
+-            self.metronome_tick()
+-            self.metronome_timer.start()
+-
+-    def stop_metronome_clock(self) -> None:
+-        self.metronome_timer.stop()
+-        self.clear_metronome_beat()
+-
+-    def set_metronome_volume(self, value: int) -> None:
+-        self.metronome_volume = value
+-        for sound in self.metronome_sounds:
+-            sound.setVolume(value / 100)
+-        self.metronome_volume_label.setText(f"Click {value}%")
+-        if value == 0 and not self.metronome_muted:
+-            self.toggle_metronome_mute()
+-
+-    def toggle_metronome_mute(self) -> None:
+-        self.metronome_muted = not self.metronome_muted
+-        for sound in self.metronome_sounds:
+-            sound.stop()
+-        self.metronome_mute_button.setIcon(
+-            self.style().standardIcon(
+-                QStyle.StandardPixmap.SP_MediaVolumeMuted
+-                if self.metronome_muted
+-                else QStyle.StandardPixmap.SP_MediaVolume
+-            )
+-        )
+-        self.metronome_mute_button.setToolTip(
+-            "Ativar click (C)" if self.metronome_muted else "Silenciar click (C)"
+-        )
+-        if not self.metronome_on:
+-            self.clear_metronome_beat()
+-
+-    def set_pad_volume(self, value: int) -> None:
+-        self.pad_output.setVolume(value / 100)
+-        self.pad_volume_label.setText(f"Pad {value}%")
+-        if value == 0 and not self.pad_muted:
+-            self.toggle_pad_mute()
+-
+-    def toggle_pad_mute(self) -> None:
+-        self.pad_muted = not self.pad_muted
+-        self.pad_output.setMuted(self.pad_muted)
+-        self.pad_mute_button.setIcon(
+-            self.style().standardIcon(
+-                QStyle.StandardPixmap.SP_MediaVolumeMuted
+-                if self.pad_muted
+-                else QStyle.StandardPixmap.SP_MediaVolume
+-            )
+-        )
+-        self.pad_mute_button.setToolTip(
+-            "Ativar pad (P)" if self.pad_muted else "Silenciar pad (P)"
+-        )
+-
+-    def set_pad_active(self, enabled: bool) -> None:
+-        self.pad_active = enabled
+-        self.pad_button.setText("Pad ativo" if enabled else "Pad")
+-        if enabled:
+-            self.update_pad_source()
+-        else:
+-            self.pad_player.stop()
+-
+-    def update_pad_source(self) -> None:
+-        if not self.pad_active or not (self.current_index >= 0 and self.current_songs):
+-            return
+-        song = self.database.song(int(self.current_songs[self.current_index]["id"]))
+-        pad_path = pad_asset_path((song["musical_key"] if song else "") or self.custom_key)
+-        if not pad_path:
+-            self.pad_player.stop()
+-            return
+-        current_source = self.pad_player.source().toLocalFile()
+-        if current_source != str(pad_path):
+-            self.pad_player.setSource(QUrl.fromLocalFile(str(pad_path)))
+-        if self.pad_player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+-            self.pad_player.play()
+-
+-    def update_metronome(self) -> None:
+-        if not self.current_songs or self.current_index < 0:
+-            self.stop_metronome_clock()
+-            return
+-        song = self.database.song(int(self.current_songs[self.current_index]["id"]))
+-        bpm = song["bpm"] if song else None
+-        if not bpm or bpm <= 0 or self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+-            self.stop_metronome_clock()
+-            return
+-        self.start_metronome_clock()
+-
+-    def refresh_song_metadata(self, song_id: int) -> None:
+-        if not self.current_songs:
+-            return
+-        index = next(
+-            (index for index, song in enumerate(self.current_songs) if song["id"] == song_id),
+-            -1,
+-        )
+-        if index < 0:
+-            return
+-        self.current_songs = self.database.setlist_songs(int(self.setlist_combo.currentData()))
+-        song = self.database.song(song_id)
+-        if not song:
+-            return
+-        self.remote_bpm = song["bpm"]
+-        self.bpm_label.setText(f"BPM: {song['bpm'] or '—'}")
+-        self.duration_label.setText(f"Fim\n{format_time(max(song['duration_ms'], 0))}")
+-        self.update_metronome()
+-
+-    def remote_state(self) -> dict[str, Any]:
+-        return {
+-            "song": self.remote_song_title,
+-            "position_ms": self.current_position_ms,
+-            "section": self.current_section_title,
+-            "key": self.custom_key or None,
+-            "bpm": self.remote_bpm,
+-            "playing": self.remote_playing,
+-        }
+-
+-    def on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
+-        self.remote_playing = state == QMediaPlayer.PlaybackState.PlayingState
+-        if self.remote_playing:
+-            self.start_metronome_clock()
+-        else:
+-            self.stop_metronome_clock()
+-
+-    def handle_remote_action(self, action: str) -> None:
+-        actions = {
+-            "play": self.start_playback,
+-            "pause": self.player.pause,
+-            "stop": self.player.stop,
+-            "next-section": lambda: self.navigate_section(1),
+-            "previous-section": lambda: self.navigate_section(-1),
+-            "next-song": lambda: self.select_song(min(len(self.current_songs) - 1, self.current_index + 1)),
+-            "previous-song": lambda: self.select_song(max(0, self.current_index - 1)),
+-        }
+-        callback = actions.get(action)
+-        if callback is not None:
+-            callback()
+-
+-    def toggle_mute(self) -> None:
+-        muted = not self.audio_output.isMuted()
+-        self.audio_output.setMuted(muted)
+-        self.mute_button.setIcon(
+-            self.style().standardIcon(
+-                QStyle.StandardPixmap.SP_MediaVolumeMuted if muted else QStyle.StandardPixmap.SP_MediaVolume
+-            )
+-        )
+-        self.mute_button.setToolTip("Ativar som" if muted else "Mute")
+-
+-    def toggle_play_pause(self) -> None:
+-        if self.countdown_active:
+-            return
+-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+-            self.player.pause()
+-        else:
+-            self.start_playback()
+-
+-    def start_playback(self) -> None:
+-        if self.countdown_active:
+-            return
+-        if self.player.position() <= 250:
+-            self.countdown_active = True
+-            self.configure_countin_timing()
+-            self.start_metronome_clock()
+-            self.countdown_overlay.setParent(self.window())
+-            self.countdown_overlay.setGeometry(self.window().rect())
+-            self.countdown_overlay.start()
+-            self.start_countin_voice()
+-            return
+-        self.player.play()
+-
+-    def finish_countdown(self) -> None:
+-        self.countdown_active = False
+-        self.countin_audio_timer.stop()
+-        self.countin_audio_player.stop()
+-        self.player.setPosition(0)
+-        self.player.play()
+-        self.start_metronome_clock()
+-
+-    def set_countin_voice_enabled(self, enabled: bool) -> None:
+-        self.countin_voice_enabled = enabled
+-
+-    def set_loop_section(self, enabled: bool) -> None:
+-        self.loop_section = enabled
+-        self.loop_section_button.setText("Loop ativo" if enabled else "Loop seção")
+-
+-    def start_countin_voice(self) -> None:
+-        if not self.countin_voice_enabled:
+-            return
+-        self.countin_audio_index = 0
+-        self.play_next_countin_voice()
+-        self.countin_audio_timer.start()
+-
+-    def configure_countin_timing(self) -> None:
+-        bpm = self.current_song_bpm()
+-        beat_interval = max(100, int(60000 / bpm)) if bpm and bpm > 0 else 800
+-        countin_interval = beat_interval * 2
+-        self.countdown_overlay.set_interval(countin_interval)
+-        self.countin_audio_timer.setInterval(countin_interval)
+-
+-    def current_song_bpm(self) -> float | None:
+-        if not self.current_songs or self.current_index < 0:
+-            return None
+-        if self.live_bpm is not None:
+-            return self.live_bpm
+-        song = self.database.song(int(self.current_songs[self.current_index]["id"]))
+-        return float(song["bpm"]) if song and song["bpm"] else None
+-
+-    def change_live_bpm(self, delta: int) -> None:
+-        current = self.current_song_bpm()
+-        if current is None:
+-            return
+-        self.live_bpm = max(20.0, min(300.0, current + delta))
+-        self.remote_bpm = self.live_bpm
+-        self.bpm_label.setText(f"BPM: {self.live_bpm:g}")
+-        self.start_metronome_clock()
+-
+-    def play_next_countin_voice(self) -> None:
+-        if self.countin_audio_index >= 4:
+-            self.countin_audio_timer.stop()
+-            return
+-        voice_path = application_asset(
+-            f"Song Sections/Portugese - {self.countin_audio_index + 1}.wav"
+-        )
+-        self.countin_audio_player.stop()
+-        self.countin_audio_player.setSource(QUrl.fromLocalFile(str(voice_path)))
+-        self.countin_audio_player.play()
+-        self.countin_audio_index += 1
+-
+-    def navigate_song_on_double_press(self, direction: int) -> None:
+-        now = time.monotonic()
+-        if now - self.last_horizontal_key <= 0.35:
+-            self.select_song(max(0, min(len(self.current_songs) - 1, self.current_index + direction)))
+-            self.last_horizontal_key = 0.0
+-        else:
+-            self.last_horizontal_key = now
+-
+-    def navigate_section(self, direction: int) -> None:
+-        if not self.current_sections:
+-            return
+-        position = self.player.position()
+-        starts = [section["start_ms"] for section in self.current_sections]
+-        if direction > 0:
+-            target = next((start for start in starts if start > position + 500), starts[-1])
+-        else:
+-            previous = [start for start in starts if start < position - 500]
+-            target = previous[-1] if previous else starts[0]
+-        self.player.setPosition(target)
+-        try:
+-            self.refresh_sections()
+-            self.update_section_cards()
+-        except Exception:
+-            pass
+-
+-    def change_transposition(self, steps: int) -> None:
+-        self.transpose_steps = max(-12, min(12, self.transpose_steps + steps))
+-        self.transpose_label.setText(f"Transposição: {self.transpose_steps:+d}")
+-        self.key_label.setText(
+-            f"Tom: {transpose_chord(self.custom_key or '—', self.transpose_steps)}"
+-        )
+-        self.update_chord_display(self.current_position_ms)
+-
+-    def refresh_setlists(self) -> None:
+-        current = self.setlist_combo.currentData()
+-        self.setlist_combo.blockSignals(True)
+-        self.setlist_combo.clear()
+-        for row in self.database.setlists():
+-            self.setlist_combo.addItem(row["name"], row["id"])
+-        index = self.setlist_combo.findData(current) if current is not None else -1
+-        self.setlist_combo.setCurrentIndex(index)
+-        self.setlist_combo.blockSignals(False)
+-        if index >= 0:
+-            self.load_setlist()
+-
+-    def load_setlist(self) -> None:
+-        if self.setlist_combo.currentData() is None:
+-            return
+-        setlist_id = int(self.setlist_combo.currentData())
+-        if self.performance_run_id is None:
+-            self.performance_run_id = self.database.start_performance(setlist_id)
+-            self.performance_started_ms = int(time.monotonic() * 1000)
+-        self.setlist_total_label.setText(
+-            f"Duração da setlist: {format_time(self.database.setlist_duration_ms(setlist_id))}"
+-        )
+-        selected_song_id = (
+-            self.current_songs[self.current_index]["id"]
+-            if 0 <= self.current_index < len(self.current_songs)
+-            else None
+-        )
+-        self.current_songs = self.database.setlist_songs(self.setlist_combo.currentData())
+-        self.repertoire.clear()
+-        for song in self.current_songs:
+-            self.repertoire.addItem(song["title"])
+-        if self.current_songs:
+-            new_index = next(
+-                (index for index, song in enumerate(self.current_songs) if song["id"] == selected_song_id),
+-                0,
+-            )
+-            if self.current_index != new_index or self.performance_event_id is None:
+-                self.select_song(new_index)
+-        else:
+-            self.current_index = -1
+-            self.remote_song_title = None
+-            self.remote_bpm = None
+-            self.current_sections = []
+-            self.waveform.set_track(1, [])
+-
+-    def closeEvent(self, event) -> None:
+-        if self.remote_server is not None:
+-            self.remote_server.close()
+-        self.pad_player.stop()
+-        if self.performance_event_id is not None:
+-            elapsed = max(0, int(time.monotonic() * 1000) - self.performance_event_started_ms)
+-            self.database.finish_performance_event(self.performance_event_id, elapsed)
+-        if self.performance_run_id is not None:
+-            elapsed = max(0, int(time.monotonic() * 1000) - self.performance_started_ms)
+-            self.database.finish_performance(self.performance_run_id, elapsed)
+-        super().closeEvent(event)
+-
+-    def select_song(self, index: int) -> None:
+-        if index < 0 or index >= len(self.current_songs):
+-            return
+-        self.current_index = index
+-        song = self.current_songs[index]
+-        if self.performance_event_id is not None:
+-            elapsed = max(0, int(time.monotonic() * 1000) - self.performance_event_started_ms)
+-            self.database.finish_performance_event(self.performance_event_id, elapsed)
+-            self.performance_event_id = None
+-        if self.performance_run_id is not None:
+-            self.performance_event_id = self.database.start_performance_event(
+-                self.performance_run_id, int(song["id"])
+-            )
+-            self.performance_event_started_ms = int(time.monotonic() * 1000)
+-        self.remote_song_title = song["title"]
+-        self.remote_bpm = song["bpm"]
+-        self.live_bpm = float(song["bpm"]) if song["bpm"] else None
+-        self.player.stop()
+-        audio_path = str(song["file_path"] or "")
+-        if audio_path.startswith(("youtube://", "created://")) or not Path(audio_path).is_file():
+-            self.player.setSource(QUrl())
+-        else:
+-            self.player.setSource(QUrl.fromLocalFile(audio_path))
+-        self.current_sections = self.database.sections(song["id"])
+-        self.current_chords = self.database.song_chords(song["id"])
+-        self.stage_notes.setText(f"Notas: {song['stage_notes'] or '—'}")
+-        self.original_key = song["original_key"] or song["musical_key"] or ""
+-        self.custom_key = song["musical_key"] or self.original_key
+-        self.song_key_delta = key_delta(self.original_key, self.custom_key)
+-        self.update_pad_source()
+-        self.transpose_steps = 0
+-        self.transpose_label.setText("Transposição: 0")
+-        self.key_label.setText(f"Tom: {self.custom_key or '—'}")
+-        self.bpm_label.setText(f"BPM: {self.live_bpm:g}" if self.live_bpm else "BPM: —")
+-        self.update_metronome()
+-        self.waveform.set_track(
+-            max(song["duration_ms"], 1),
+-            [(row["name"], row["start_ms"]) for row in self.current_sections],
+-        )
+-        self.waveform.set_position(0)
+-        self.player.setPosition(0)
+-        self.current_position_ms = 0
+-        self.sections.clear()
+-        for row_index in range(len(self.current_songs)):
+-            item = self.repertoire.item(row_index)
+-            font = QFont(item.font())
+-            font.setBold(row_index == index)
+-            item.setFont(font)
+-        for section in self.current_sections:
+-            item = QListWidgetItem(f"● {section['name']}  ({section['start_ms'] / 1000:.1f}s)")
+-            item.setData(Qt.ItemDataRole.UserRole, section["start_ms"])
+-            item.setForeground(QColor(section_color(section["name"])))
+-            self.sections.addItem(item)
+-        self.position_timer.start()
+-        self.current_title = song["title"]
+-        self.marquee_offset = 0
+-        self.update_marquee()
+-        self.duration_label.setText(f"Fim\n{format_time(max(song['duration_ms'], 0))}")
+-        self.elapsed_label.setText("0:00")
+-        self.active_section_index = 0
+-        try:
+-            self.update_section_cards()
+-        except Exception:
+-            pass
+-
+-    def on_position_changed(self, position_ms: int) -> None:
+-        self.current_position_ms = position_ms
+-        self.waveform.set_position(position_ms)
+-        self.elapsed_label.setText(format_time(position_ms))
+-        self.update_chord_display(position_ms)
+-        if self.current_index >= 0:
+-            duration_ms = max(
+-                self.player.duration(),
+-                self.current_songs[self.current_index]["duration_ms"],
+-                0,
+-            )
+-            self.duration_label.setText(f"Fim\n{format_time(duration_ms)}")
+-        if self.current_sections and self.loop_section:
+-            next_start = next(
+-                (
+-                    section["start_ms"]
+-                    for section in self.current_sections[self.active_section_index + 1 :]
+-                    if section["start_ms"] > position_ms
+-                ),
+-                duration_ms,
+-            )
+-            if position_ms >= next_start - 40:
+-                self.player.setPosition(self.current_sections[self.active_section_index]["start_ms"])
+-                return
+-        next_section = next(
+-            (
+-                section
+-                for section in self.current_sections
+-                if section["start_ms"] > position_ms
+-            ),
+-            None,
+-        )
+-        self.section_alert = bool(next_section and 0 <= next_section["start_ms"] - position_ms <= 4000)
+-        self.apply_current_section_style()
+-        if self.current_index < 0:
+-            return
+-        sections = self.current_sections
+-        active_index = 0
+-        for index, section in enumerate(sections):
+-            if position_ms >= section["start_ms"]:
+-                active_index = index
+-            else:
+-                break
+-        self.sections.setCurrentRow(active_index if sections else -1)
+-        if self.active_section_index != active_index:
+-            self.active_section_index = active_index
+-            try:
+-                self.update_section_cards()
+-            except Exception:
+-                pass
+-        else:
+-            try:
+-                self.update_section_cards()
+-            except Exception:
+-                pass
+-
+-    def on_duration_changed(self, value: int) -> None:
+-        if self.current_index < 0 or value <= 0:
+-            return
+-        song_id = int(self.current_songs[self.current_index]["id"])
+-        self.database.update_song_duration(song_id, value)
+-        self.current_songs = self.database.setlist_songs(int(self.setlist_combo.currentData()))
+-        self.setlist_total_label.setText(
+-            f"Duração da setlist: {format_time(self.database.setlist_duration_ms(int(self.setlist_combo.currentData())))}"
+-        )
+-        self.waveform.set_track(value, self.waveform.markers)
+-        self.duration_label.setText(f"Fim\n{format_time(value)}")
+-
+-    def update_chord_display(self, position_ms: int) -> None:
+-        if not self.current_chords:
+-            self.chord_current.setText("Cifras não disponíveis")
+-            self.chord_next_label.setText("Use a aba Marcadores para informar BPM/tom ou buscar cifras.")
+-            self.clear_chord_chips()
+-            return
+-        active_index = 0
+-        for index, chord in enumerate(self.current_chords):
+-            if position_ms >= chord["start_seconds"] * 1000:
+-                active_index = index
+-            else:
+-                break
+-        active = self.current_chords[active_index]
+-        current = transpose_chord(active["note_fmt"], self.song_key_delta + self.transpose_steps)
+-        next_notes = [
+-            transpose_chord(chord["note_fmt"], self.song_key_delta + self.transpose_steps)
+-            for chord in self.current_chords[active_index + 1: active_index + 5]
+-        ]
+-        self.chord_current.setText(current)
+-        self.chord_next_label.setText("Próximas:")
+-        self.clear_chord_chips()
+-        for note in next_notes or ["—"]:
+-            chip = QLabel(note)
+-            chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+-            chip.setStyleSheet(
+-                "QLabel { background-color: #334155; color: #f8fafc; "
+-                "border: 1px solid #64748b; border-radius: 8px; "
+-                "padding: 4px 9px; font-size: 15px; font-weight: 600; }"
+-            )
+-            self.chord_next_chips.addWidget(chip)
+-
+-    def clear_chord_chips(self) -> None:
+-        while self.chord_next_chips.count():
+-            item = self.chord_next_chips.takeAt(0)
+-            widget = item.widget()
+-            if widget is not None:
+-                widget.deleteLater()
+-
+-            widget = item.widget()
+-            if widget is not None:
+-                widget.deleteLater()
+-
+-    def create_section_card(self, section: sqlite3.Row, current: bool = False) -> QFrame:
+-        card = SectionCard(section["start_ms"])
+-        card.double_clicked.connect(self.player.setPosition)
+-        color = section_color(section["name"])
+-        card.setStyleSheet(
+-            f"QFrame {{ background-color: {color}; border-radius: 8px; }}"
+-            "QLabel { color: white; }"
+-        )
+-        layout = QVBoxLayout(card)
+-        layout.setContentsMargins(12 if current else 8, 10 if current else 7, 12 if current else 8, 10 if current else 7)
+-        card.setMinimumHeight(150 if current else 82)
+-        card.setMaximumHeight(150 if current else 82)
+-        name = QLabel(section["name"])
+-        name.setStyleSheet("font-size: 22px; font-weight: 700;" if current else "font-size: 14px; font-weight: 600;")
+-        time = QLabel(f"{section['start_ms'] / 1000:.1f}s")
+-        time.setStyleSheet("font-size: 13px;" if current else "font-size: 11px;")
+-        layout.addWidget(name)
+-        layout.addWidget(time)
+-        return card
+-
+-        if not sections:
+-            self.active_section_index = 0
+-            self.current_section_title = "Nenhuma seção definida"
+-            self.apply_current_section_style()
+-            return
+-        active_index = max(0, min(active_index, len(sections) - 1))
+-        active = sections[active_index]
+-        self.active_section_index = active_index
+-        color = section_color(active["name"])
+-        self.apply_current_section_style()
+-        self.current_section_title = active["name"]
+-        pass
+-
+-
+ class MainWindow(QMainWindow):
+     def __init__(self) -> None:
+         super().__init__()
+@@ -4678,6 +3419,7 @@ class MainWindow(QMainWindow):
+         self.live.refresh_setlists()
+ 
+     def closeEvent(self, event) -> None:
++        self.live.shutdown()
+         if self.sync_server is not None:
+             self.sync_server.close()
+         super().closeEvent(event)
+diff --git a/common.py b/common.py
+new file mode 100644
+index 0000000..011f0a6
+--- /dev/null
++++ b/common.py
+@@ -0,0 +1,142 @@
++"""Funções compartilhadas entre o app e a tela Ao vivo."""
++from __future__ import annotations
++
++import re
++import socket
++import sys
++from pathlib import Path
++
++from PySide6.QtCore import Qt
++from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
++
++
++def application_asset(name: str) -> Path:
++    bundle_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
++    return bundle_root / "assets" / name
++
++SECTION_COLORS = {
++    "intro": "#2563eb",
++    "verso": "#16a34a",
++    "pré-refrão": "#ca8a04",
++    "pre-refrão": "#ca8a04",
++    "pre refrao": "#ca8a04",
++    "refrão": "#dc2626",
++    "refrao": "#dc2626",
++    "ponte": "#9333ea",
++    "final": "#475569",
++    "interlúdio": "#0891b2",
++    "interludio": "#0891b2",
++}
++
++
++def section_color(name: str) -> str:
++    normalized = name.strip().casefold()
++    for key, color in SECTION_COLORS.items():
++        if key in normalized:
++            return color
++    return "#64748b"
++
++
++def format_time(milliseconds: int) -> str:
++    total_seconds = max(0, milliseconds) // 1000
++    return f"{total_seconds // 60}:{total_seconds % 60:02d}"
++
++
++def build_default_thumbnail(title: str, width: int = 320, height: int = 180) -> QPixmap:
++    pixmap = QPixmap(width, height)
++    pixmap.fill(QColor("#27272a"))
++    painter = QPainter(pixmap)
++    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
++    painter.setPen(QColor("#3f3f46"))
++    painter.drawRect(0, 0, width - 1, height - 1)
++    painter.setPen(QColor("#fafafa"))
++    font = QFont()
++    font.setPointSize(13)
++    font.setBold(True)
++    painter.setFont(font)
++    display_text = (title or "SEM TÍTULO").strip().upper()
++    painter.drawText(
++        pixmap.rect().adjusted(16, 12, -16, -12),
++        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
++        display_text,
++    )
++    painter.end()
++    return pixmap
++
++
++def song_thumbnail_pixmap(
++    title: str,
++    thumbnail_path: str | None = None,
++    width: int = 320,
++    height: int = 180,
++) -> QPixmap:
++    if thumbnail_path:
++        path = Path(thumbnail_path)
++        if path.exists():
++            loaded = QPixmap(str(path))
++            if not loaded.isNull():
++                return loaded.scaled(
++                    width,
++                    height,
++                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
++                    Qt.TransformationMode.SmoothTransformation,
++                )
++    return build_default_thumbnail(title, width, height)
++
++
++def metronome_click_path() -> Path:
++    return application_asset("Click Tracks/New Click -  Cowbell-quarter.wav")
++
++
++def local_ip_address() -> str:
++    try:
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
++            probe.connect(("8.8.8.8", 80))
++            return probe.getsockname()[0]
++    except OSError:
++        try:
++            return socket.gethostbyname(socket.gethostname())
++        except OSError:
++            return "127.0.0.1"
++
++
++def pad_asset_path(musical_key: str) -> Path | None:
++    root = musical_key.strip().casefold().replace("♯", "#").replace("♭", "b")
++    root = root.split("/")[0].replace("major", "").replace("minor", "").strip()
++    aliases = {"c#": "csus", "db": "csus", "d#": "dsus", "eb": "dsus", "f#": "fsus", "gb": "fsus", "g#": "gsus", "ab": "gsus", "a#": "asus", "bb": "asus"}
++    filename = aliases.get(root, root)
++    candidate = application_asset(f"Pads/{filename}.m4a")
++    return candidate if candidate.exists() else None
++
++
++CHROMATIC_NOTES = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
++NOTE_ALIASES = {"Db": "C#", "D#": "Eb", "G#": "Ab", "A#": "Bb"}
++
++
++def transpose_chord(chord: str, semitones: int) -> str:
++    if not chord or chord == "N" or semitones % 12 == 0:
++        return chord
++    match = re.match(r"^([A-G](?:#|b)?)(.*)$", chord)
++    if not match:
++        return chord
++    note = NOTE_ALIASES.get(match.group(1), match.group(1))
++    if note not in CHROMATIC_NOTES:
++        return chord
++    index = (CHROMATIC_NOTES.index(note) + semitones) % 12
++    return CHROMATIC_NOTES[index] + match.group(2)
++
++
++def key_pitch(key: str) -> int | None:
++    match = re.match(r"^([A-G](?:#|b)?)", (key or "").strip())
++    if not match:
++        return None
++    note = NOTE_ALIASES.get(match.group(1), match.group(1))
++    return CHROMATIC_NOTES.index(note) if note in CHROMATIC_NOTES else None
++
++
++def key_delta(original_key: str, custom_key: str) -> int:
++    original_pitch = key_pitch(original_key)
++    custom_pitch = key_pitch(custom_key)
++    if original_pitch is None or custom_pitch is None:
++        return 0
++    return (custom_pitch - original_pitch + 6) % 12 - 6
+diff --git a/live_audio.py b/live_audio.py
+new file mode 100644
+index 0000000..d79c407
+--- /dev/null
++++ b/live_audio.py
+@@ -0,0 +1,183 @@
++"""Regras de áudio do Ao vivo: estado do mixer, transporte e arquivos de pad."""
++from __future__ import annotations
++
++from pathlib import Path
++
++from PySide6.QtCore import QElapsedTimer, QObject, QTimer, QUrl, Signal
++from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
++
++try:
++    from . import loops
++    from .common import application_asset, key_pitch
++except ImportError:
++    import loops
++    from common import application_asset, key_pitch
++
++CHANNELS = (
++    ("click", "Click"),
++    ("shimmer", "Pad 1 — Shimmer"),
++    ("guitar", "Pad 2 — Guitar"),
++    ("custom", "Pad 3 — Custom"),
++    ("loop", "Loop"),
++    ("fx", "FX"),
++)
++PAD_CHANNELS = ("shimmer", "guitar", "custom")
++DEFAULT_VOLUMES = {"click": 80, "shimmer": 70, "guitar": 65, "custom": 60, "loop": 75, "fx": 60}
++DEFAULT_MUTED = ("click", "loop", "fx")
++PAD_NAMES = ("c", "csus", "d", "dsus", "e", "f", "fsus", "g", "gsus", "a", "asus", "b")
++
++
++class MixerState:
++    """Volume, mute e solo de cada canal. Canal oculto não participa do solo."""
++
++    def __init__(self) -> None:
++        self.volume = dict(DEFAULT_VOLUMES)
++        self.muted = set(DEFAULT_MUTED)
++        self.solo: set[str] = set()
++        self.visible = {channel for channel, _ in CHANNELS}
++
++    def set_visible(self, channel: str, visible: bool) -> None:
++        (self.visible.add if visible else self.visible.discard)(channel)
++
++    def gain(self, channel: str) -> float:
++        soloed = self.solo & self.visible
++        if channel not in self.visible or channel in self.muted or (soloed and channel not in soloed):
++            return 0.0
++        return self.volume[channel] / 100
++
++
++def pad_file(layer: str, musical_key: str) -> Path | None:
++    """Mesma organização de pastas do app Android, com assets/Pads como reserva."""
++    pitch = key_pitch(musical_key)
++    if pitch is None:
++        return None
++    name = PAD_NAMES[pitch]
++    relative = {
++        "shimmer": f"shimmer_pads/shimmer_{name}.mp3",
++        "guitar": f"guitar_pads/guitar_{name}.mp3",
++        "custom": f"pads_cont/{name}.m4a",
++    }[layer]
++    roots = [application_asset("sounds")]
++    loops_root = loops.loops_dir()
++    if loops_root:
++        roots.append(loops_root.parent)
++    candidates = [root / relative for root in roots]
++    if layer == "custom":
++        candidates.append(application_asset(f"Pads/{name}.m4a"))
++    return next((path for path in candidates if path.is_file()), None)
++
++
++class LoopingPlayer(QObject):
++    """Player de repetição contínua usado pelos pads e pelo loop."""
++
++    def __init__(self, parent: QObject) -> None:
++        super().__init__(parent)
++        self.player = QMediaPlayer(self)
++        self.output = QAudioOutput(self)
++        self.player.setAudioOutput(self.output)
++        self.player.setLoops(QMediaPlayer.Loops.Infinite)
++        self.path: Path | None = None
++
++    def load(self, path: Path | None) -> None:
++        if path == self.path:
++            return
++        self.path = path
++        self.player.stop()
++        self.player.setSource(QUrl.fromLocalFile(str(path)) if path else QUrl())
++
++    def play(self) -> None:
++        if self.path and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
++            self.player.play()
++
++
++class Transport(QObject):
++    """Linha do tempo da música. Sem MP3, um relógio interno substitui o player."""
++
++    position_changed = Signal(int)
++    playing_changed = Signal(bool)
++    duration_found = Signal(int)
++
++    def __init__(self, parent: QObject) -> None:
++        super().__init__(parent)
++        self.player = QMediaPlayer(self)
++        self.output = QAudioOutput(self)
++        self.player.setAudioOutput(self.output)
++        self.has_audio = False
++        self.fallback_ms = 0
++        self._offset = 0
++        self._virtual_playing = False
++        self._clock = QElapsedTimer()
++        self.timer = QTimer(self)
++        self.timer.setInterval(50)
++        self.timer.timeout.connect(self._tick)
++        self.player.playbackStateChanged.connect(self._media_state)
++        self.player.durationChanged.connect(lambda ms: ms > 0 and self.has_audio and self.duration_found.emit(ms))
++
++    def load(self, path: Path | None, fallback_ms: int) -> None:
++        self.stop()
++        self.has_audio = path is not None
++        self.fallback_ms = fallback_ms
++        self.player.setSource(QUrl.fromLocalFile(str(path)) if path else QUrl())
++
++    def is_playing(self) -> bool:
++        if self.has_audio:
++            return self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
++        return self._virtual_playing
++
++    def duration(self) -> int:
++        return max(self.player.duration(), self.fallback_ms) if self.has_audio else self.fallback_ms
++
++    def position(self) -> int:
++        if self.has_audio:
++            return self.player.position()
++        elapsed = self._clock.elapsed() if self._virtual_playing else 0
++        return min(self._offset + elapsed, self.fallback_ms)
++
++    def play(self) -> None:
++        if self.has_audio:
++            self.player.play()
++        elif not self._virtual_playing and self.fallback_ms:
++            self._virtual_playing = True
++            self._clock.start()
++            self.timer.start()
++            self.playing_changed.emit(True)
++
++    def pause(self) -> None:
++        if self.has_audio:
++            self.player.pause()
++        elif self._virtual_playing:
++            self._offset = self.position()
++            self._virtual_playing = False
++            self.timer.stop()
++            self.playing_changed.emit(False)
++
++    def stop(self) -> None:
++        if self.has_audio:
++            self.player.stop()
++        else:
++            self.pause()
++            self._offset = 0
++        self.position_changed.emit(0)
++
++    def seek(self, position_ms: int) -> None:
++        position_ms = max(0, min(int(position_ms), self.duration() or int(position_ms)))
++        if self.has_audio:
++            self.player.setPosition(position_ms)
++        else:
++            self._offset = position_ms
++            if self._virtual_playing:
++                self._clock.restart()
++        self.position_changed.emit(position_ms)
++
++    def _media_state(self, _state: QMediaPlayer.PlaybackState) -> None:
++        if not self.has_audio:
++            return
++        playing = self.is_playing()
++        (self.timer.start if playing else self.timer.stop)()
++        self.playing_changed.emit(playing)
++
++    def _tick(self) -> None:
++        position = self.position()
++        self.position_changed.emit(position)
++        if not self.has_audio and position >= self.fallback_ms:
++            self.stop()
+diff --git a/live_page.py b/live_page.py
+new file mode 100644
+index 0000000..aa9cec5
+--- /dev/null
++++ b/live_page.py
+@@ -0,0 +1,809 @@
++"""Tela Ao vivo (player de palco) e controle remoto."""
++from __future__ import annotations
++
++import json
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from pathlib import Path
++from typing import Any
++
++from PySide6.QtCore import Qt, QTimer, QUrl, Signal
++from PySide6.QtGui import QKeySequence, QShortcut
++from PySide6.QtMultimedia import QSoundEffect
++from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
++
++try:
++    from . import loops
++    from .common import (
++        format_time, key_delta, local_ip_address, metronome_click_path, section_color,
++        song_thumbnail_pixmap, transpose_chord,
++    )
++    from .live_audio import CHANNELS, PAD_CHANNELS, LoopingPlayer, MixerState, Transport, pad_file
++    from .live_widgets import (
++        ACCENT, LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, button, label,
++    )
++except ImportError:
++    import loops
++    from common import (
++        format_time, key_delta, local_ip_address, metronome_click_path, section_color,
++        song_thumbnail_pixmap, transpose_chord,
++    )
++    from live_audio import CHANNELS, PAD_CHANNELS, LoopingPlayer, MixerState, Transport, pad_file
++    from live_widgets import (
++        ACCENT, LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, button, label,
++    )
++
++
++class RemoteControlServer:
++    def __init__(self, controller: "LivePage", host: str = "0.0.0.0", port: int = 8765) -> None:
++        self.controller = controller
++        self.server = ThreadingHTTPServer((host, port), self._handler_type())
++        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
++        self.thread.start()
++
++    def _handler_type(self):
++        controller = self.controller
++
++        class Handler(BaseHTTPRequestHandler):
++            def _send(self, payload: dict[str, Any], status: int = 200) -> None:
++                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
++                self.send_response(status)
++                self.send_header("Content-Type", "application/json; charset=utf-8")
++                self.send_header("Content-Length", str(len(body)))
++                self.end_headers()
++                self.wfile.write(body)
++
++            def _send_html(self) -> None:
++                body = """<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
++<title>Live Setlists Remote</title><style>
++body{font:18px system-ui;background:#0f172a;color:#f8fafc;max-width:560px;margin:auto;padding:20px}
++button{font-size:20px;padding:14px;margin:5px;border:0;border-radius:10px;background:#334155;color:white}
++#state{padding:16px;background:#1e293b;border-radius:10px;margin-bottom:12px}
++</style><h1>Live Setlists</h1><div id="state">Carregando...</div>
++<button onclick="act('previous-song')">Musica anterior</button><button onclick="act('next-song')">Proxima musica</button><br>
++<button onclick="act('previous-section')">Secao anterior</button><button onclick="act('next-section')">Proxima secao</button><br>
++<button onclick="act('play')">Play</button><button onclick="act('pause')">Pause</button><button onclick="act('stop')">Stop</button>
++<script>
++async function load(){let s=await fetch('/api/state').then(r=>r.json());state.innerHTML='<b>'+ (s.song||'Nenhuma musica')+
++'<\\/b><br>Secao: '+s.section+'<br>Tom: '+(s.key||'—')+' | BPM: '+(s.bpm||'—')+
++'<br>Tempo: '+Math.floor(s.position_ms/60000)+':'+String(Math.floor(s.position_ms/1000)%60).padStart(2,'0')+
++'<br>'+ (s.playing?'Tocando':'Parado');}
++async function act(name){await fetch('/api/'+name,{method:'POST'});load()} load(); setInterval(load,1000);
++</script>""".encode("utf-8")
++                self.send_response(200)
++                self.send_header("Content-Type", "text/html; charset=utf-8")
++                self.send_header("Content-Length", str(len(body)))
++                self.end_headers()
++                self.wfile.write(body)
++
++            def do_GET(self) -> None:
++                if self.path == "/":
++                    self._send_html()
++                elif self.path == "/api/state":
++                    self._send(controller.remote_state())
++                else:
++                    self._send({"error": "not_found"}, 404)
++
++            def do_POST(self) -> None:
++                routes = {
++                    "/api/play": "play",
++                    "/api/pause": "pause",
++                    "/api/stop": "stop",
++                    "/api/next-section": "next-section",
++                    "/api/previous-section": "previous-section",
++                    "/api/next-song": "next-song",
++                    "/api/previous-song": "previous-song",
++                }
++                action = routes.get(self.path)
++                if action is None:
++                    self._send({"error": "not_found"}, 404)
++                    return
++                controller.remote_action.emit(action)
++                self._send(controller.remote_state())
++
++            def log_message(self, *_: object) -> None:
++                return
++
++        return Handler
++
++    def close(self) -> None:
++        self.server.shutdown()
++        self.server.server_close()
++
++
++class LivePage(QWidget):
++    remote_action = Signal(str)
++
++    def __init__(self, database: Any) -> None:
++        super().__init__()
++        self.database = database
++        self.current_songs: list[Any] = []
++        self.current_index = -1
++        self.song: Any = None
++        self.current_sections: list[Any] = []
++        self.current_chords: list[Any] = []
++        self.signature: tuple = ()
++        self.active_section_index = 0
++        self.transpose_steps = 0
++        self.song_key_delta = 0
++        self.custom_key = ""
++        self.live_bpm: float | None = None
++        self.loop_section = False
++        self.countdown_active = False
++        self.last_horizontal_key = 0.0
++        self.current_position_ms = 0
++        self.current_section_title = "Nenhuma seção"
++        self.remote_song_title: str | None = None
++        self.remote_bpm: float | None = None
++        self.remote_playing = False
++        self.performance_run_id: int | None = None
++        self.performance_event_id: int | None = None
++        self.performance_started_ms = 0
++        self.performance_event_started_ms = 0
++
++        self.mixer = MixerState()
++        self.transport = Transport(self)
++        self.pads = {layer: LoopingPlayer(self) for layer in PAD_CHANNELS}
++        self.loop_player = LoopingPlayer(self)
++        self.click_sounds = []
++        for _ in range(4):
++            sound = QSoundEffect(self)
++            sound.setSource(QUrl.fromLocalFile(str(metronome_click_path())))
++            self.click_sounds.append(sound)
++        self.click_index = 0
++        self.metronome_timer = QTimer(self)
++        self.metronome_timer.setTimerType(Qt.TimerType.PreciseTimer)
++        self.metronome_timer.timeout.connect(self.metronome_tick)
++
++        self._build_ui()
++        for channel, strip in self.strips.items():
++            strip.fader.setValue(self.mixer.volume[channel])
++            strip.mute.setChecked(channel in self.mixer.muted)
++            strip.volume_changed.connect(self.set_channel_volume)
++            strip.mute_changed.connect(self.set_channel_mute)
++            strip.solo_changed.connect(self.set_channel_solo)
++
++        self.transport.position_changed.connect(self.on_position_changed)
++        self.transport.playing_changed.connect(self.on_playing_changed)
++        self.transport.duration_found.connect(self.on_duration_found)
++        self.timeline.seek_requested.connect(self.seek)
++        self.remote_action.connect(self.handle_remote_action)
++        self.countdown_overlay = CountdownOverlay(self.window())
++        self.countdown_overlay.finished.connect(self.finish_countdown)
++        self._create_shortcuts()
++        self.reset()
++        self.refresh_setlists()
++
++        self.remote_server: RemoteControlServer | None = None
++        try:
++            self.remote_server = RemoteControlServer(self)
++        except OSError:
++            self.remote_label.setText("Controle remoto indisponível (porta 8765 ocupada)")
++
++    # ---------- montagem da tela ----------
++    def _panel(self) -> tuple[QFrame, QVBoxLayout]:
++        frame = QFrame()
++        frame.setObjectName("panel")
++        layout = QVBoxLayout(frame)
++        layout.setContentsMargins(12, 8, 12, 8)
++        return frame, layout
++
++    def _scroll(self, name: str, box: type) -> tuple[QScrollArea, Any]:
++        content = QWidget()
++        content.setObjectName(name)
++        layout = box(content)
++        layout.setContentsMargins(0, 0, 0, 0)
++        layout.setSpacing(8)
++        area = QScrollArea()
++        area.setWidgetResizable(True)
++        area.setWidget(content)
++        area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
++        area.viewport().setAutoFillBackground(False)
++        content.setAutoFillBackground(False)
++        return area, layout
++
++    def _build_ui(self) -> None:
++        self.setObjectName("livePage")
++        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
++        self.setStyleSheet(LIVE_STYLE)
++
++        self.setlist_combo = QComboBox()
++        self.setlist_combo.setPlaceholderText("Selecione uma setlist")
++        self.setlist_combo.setMinimumWidth(280)
++        self.setlist_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
++        self.setlist_combo.currentIndexChanged.connect(self.load_setlist)
++        self.remote_label = label(f"Controle remoto: http://{local_ip_address()}:8765", "muted")
++        header = QHBoxLayout()
++        header.addWidget(label("LIVE SETLISTS  •  PLAYER DE PALCO", "heading"))
++        header.addStretch()
++        header.addWidget(self.setlist_combo)
++        header.addStretch()
++        header.addWidget(self.remote_label)
++
++        songs_panel, songs_layout = self._panel()
++        songs_header = QHBoxLayout()
++        songs_header.addWidget(label("MÚSICAS DA SETLIST", "heading"))
++        songs_header.addStretch()
++        self.song_counter = label("", "muted")
++        songs_header.addWidget(self.song_counter)
++        self.song_area, self.song_row = self._scroll("songRow", QHBoxLayout)
++        self.song_row.setAlignment(Qt.AlignmentFlag.AlignLeft)
++        self.song_area.setFixedHeight(144)
++        songs_layout.addLayout(songs_header)
++        songs_layout.addWidget(self.song_area)
++        self.tiles: list[SongTile] = []
++
++        sections_panel, sections_layout = self._panel()
++        sections_layout.addWidget(label("SEÇÕES  •  Toque para selecionar", "heading"))
++        self.stage_notes = label()
++        self.stage_notes.setWordWrap(True)
++        self.stage_notes.setStyleSheet("color: #fbbf24; font-weight: 600;")
++        sections_layout.addWidget(self.stage_notes)
++        self.section_area, self.section_column = self._scroll("sectionList", QVBoxLayout)
++        self.section_column.setAlignment(Qt.AlignmentFlag.AlignTop)
++        sections_layout.addWidget(self.section_area, 1)
++        self.section_buttons: list[Any] = []
++
++        mixer_panel, mixer_layout = self._panel()
++        mixer_layout.addWidget(label("MIXER DE PALCO", "heading"))
++        channels = QHBoxLayout()
++        self.strips = {}
++        for channel, title in CHANNELS:
++            self.strips[channel] = ChannelStrip(channel, title)
++            channels.addWidget(self.strips[channel], 1)
++        mixer_layout.addLayout(channels, 1)
++
++        middle = QHBoxLayout()
++        middle.addWidget(sections_panel, 2)
++        middle.addWidget(mixer_panel, 5)
++
++        timeline_panel, timeline_layout = self._panel()
++        chords = QHBoxLayout()
++        chords.addWidget(label("LINHA DO TEMPO", "heading"))
++        chords.addStretch()
++        self.chord_label = label()
++        self.chord_label.setStyleSheet(f"font-size: 24px; font-weight: 800; color: {ACCENT};")
++        self.next_chords_label = label("", "muted")
++        chords.addWidget(self.chord_label)
++        chords.addWidget(self.next_chords_label)
++        timeline_layout.addLayout(chords)
++        self.timeline = Timeline()
++        timeline_layout.addWidget(self.timeline)
++
++        controls = QHBoxLayout()
++        self.key_label = label()
++        self.bpm_label = label()
++        self.beat_indicator = label("●")
++        self.beat_indicator.setStyleSheet("color: #475569; font-size: 18px;")
++        for text, tooltip, slot in (
++            ("Tom −", "Baixar meio tom", lambda: self.change_transposition(-1)),
++            (None, "", self.key_label),
++            ("Tom +", "Subir meio tom", lambda: self.change_transposition(1)),
++            ("BPM −", "Diminuir 1 BPM", lambda: self.change_live_bpm(-1)),
++            (None, "", self.bpm_label),
++            ("BPM +", "Aumentar 1 BPM", lambda: self.change_live_bpm(1)),
++        ):
++            if text is None:
++                controls.addWidget(slot)
++                continue
++            control = button(text, tooltip=tooltip)
++            control.clicked.connect(slot)
++            controls.addWidget(control)
++        controls.addWidget(self.beat_indicator)
++        controls.addStretch()
++        self.play_button = None
++        for text, tooltip, slot in (
++            ("⏮", "Música anterior", lambda: self.step_song(-1)),
++            ("▶", "Play (Espaço)", self.start_playback),
++            ("⏸", "Pause", self.pause),
++            ("■", "Stop", self.stop),
++            ("⏭", "Próxima música", lambda: self.step_song(1)),
++        ):
++            control = button(text, "transport", tooltip)
++            control.clicked.connect(slot)
++            controls.addWidget(control)
++            if text == "▶":
++                control.setCheckable(True)
++                self.play_button = control
++        controls.addStretch()
++        loop_button = button("Loop seção", tooltip="Repetir a seção atual", checkable=True)
++        loop_button.toggled.connect(self.set_loop_section)
++        controls.addWidget(loop_button)
++        timeline_layout.addLayout(controls)
++
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(10, 8, 10, 8)
++        layout.setSpacing(8)
++        layout.addLayout(header)
++        layout.addWidget(songs_panel)
++        layout.addLayout(middle, 1)
++        layout.addWidget(timeline_panel)
++
++    def _create_shortcuts(self) -> None:
++        for key, slot in (
++            (Qt.Key.Key_Space, self.toggle_play_pause),
++            (Qt.Key.Key_Up, lambda: self.navigate_section(-1)),
++            (Qt.Key.Key_Down, lambda: self.navigate_section(1)),
++            (Qt.Key.Key_Left, lambda: self.navigate_song_on_double_press(-1)),
++            (Qt.Key.Key_Right, lambda: self.navigate_song_on_double_press(1)),
++            (Qt.Key.Key_C, lambda: self.strips["click"].mute.toggle()),
++            (Qt.Key.Key_P, self.toggle_pads_mute),
++        ):
++            QShortcut(QKeySequence(key), self).activated.connect(slot)
++
++    # ---------- mixer ----------
++    def set_channel_volume(self, channel: str, value: int) -> None:
++        self.mixer.volume[channel] = value
++        self.apply_mix()
++
++    def set_channel_mute(self, channel: str, muted: bool) -> None:
++        (self.mixer.muted.add if muted else self.mixer.muted.discard)(channel)
++        self.apply_mix()
++
++    def set_channel_solo(self, channel: str, solo: bool) -> None:
++        (self.mixer.solo.add if solo else self.mixer.solo.discard)(channel)
++        self.apply_mix()
++
++    def toggle_pads_mute(self) -> None:
++        mute = any(channel not in self.mixer.muted for channel in PAD_CHANNELS)
++        for channel in PAD_CHANNELS:
++            self.strips[channel].mute.setChecked(mute)
++
++    def apply_mix(self) -> None:
++        for sound in self.click_sounds:
++            sound.setVolume(self.mixer.gain("click"))
++        for channel, pad in self.pads.items():
++            pad.output.setVolume(self.mixer.gain(channel))
++        self.loop_player.output.setVolume(self.mixer.gain("loop"))
++        self.transport.output.setVolume(self.mixer.gain("fx"))
++
++    def set_channel_visible(self, channel: str, visible: bool) -> None:
++        self.mixer.set_visible(channel, visible)
++        self.strips[channel].setVisible(visible)
++
++    # ---------- setlist e música ----------
++    def refresh_setlists(self) -> None:
++        current = self.setlist_combo.currentData()
++        self.setlist_combo.blockSignals(True)
++        self.setlist_combo.clear()
++        for row in self.database.setlists():
++            count = len(self.database.setlist_songs(row["id"]))
++            total = format_time(self.database.setlist_duration_ms(row["id"]))
++            self.setlist_combo.addItem(f"{row['name']}  ({count} músicas • {total})", row["id"])
++        index = self.setlist_combo.findData(current) if current is not None else -1
++        self.setlist_combo.setCurrentIndex(index)
++        self.setlist_combo.blockSignals(False)
++        if index >= 0:
++            self.load_setlist()
++        elif current is not None:
++            self.reset()
++
++    def load_setlist(self) -> None:
++        setlist_id = self.setlist_combo.currentData()
++        if setlist_id is None:
++            return
++        if self.performance_run_id is None:
++            self.performance_run_id = self.database.start_performance(int(setlist_id))
++            self.performance_started_ms = int(time.monotonic() * 1000)
++        selected = self.song["id"] if self.song else None
++        self.current_songs = self.database.setlist_songs(setlist_id)
++        if not self.current_songs:
++            self.reset()
++            return
++        ids = [song["id"] for song in self.current_songs]
++        self.rebuild_tiles()
++        if selected in ids:
++            self.current_index = ids.index(selected)
++            self.update_tiles()
++        else:
++            self.select_song(0)
++
++    def rebuild_tiles(self) -> None:
++        for tile in self.tiles:
++            tile.hide()
++            tile.deleteLater()
++        self.tiles = []
++        for index, song in enumerate(self.current_songs):
++            thumbnail = str(song["thumbnail"] or "")
++            image = (
++                song_thumbnail_pixmap(song["title"], thumbnail, 232, 128)
++                if thumbnail and Path(thumbnail).is_file() else None
++            )
++            details = f"{song['artist'] or 'Artista não informado'} • {format_time(song['duration_ms'] or 0)}"
++            bpm = f"{song['bpm']:g}" if song["bpm"] else "—"
++            tile = SongTile(index, song["title"], details, f"{bpm} BPM • Tom: {song['musical_key'] or '—'}", image)
++            tile.clicked.connect(self.select_song)
++            self.song_row.addWidget(tile)
++            self.tiles.append(tile)
++        self.fit_tiles()
++
++    def fit_tiles(self) -> None:
++        """Em telas baixas os cards encolhem para sobrar altura ao mixer."""
++        height = 96 if self.height() < 660 else 128
++        for tile in self.tiles:
++            tile.setFixedHeight(height)
++        self.song_area.setFixedHeight(height + 16)
++
++    def resizeEvent(self, event) -> None:
++        super().resizeEvent(event)
++        self.fit_tiles()
++
++    def update_tiles(self) -> None:
++        for tile in self.tiles:
++            active = tile.index == self.current_index
++            tile.set_state(active, active and self.transport.is_playing())
++        total = len(self.current_songs)
++        self.song_counter.setText(f"{self.current_index + 1} de {total}" if total else "")
++
++    def reset(self) -> None:
++        self.cancel_countdown()
++        self.finish_event()
++        self.transport.load(None, 0)
++        for player in (*self.pads.values(), self.loop_player):
++            player.load(None)
++        self.current_songs, self.current_sections, self.current_chords = [], [], []
++        self.current_index, self.song, self.signature = -1, None, ()
++        self.custom_key, self.live_bpm = "", None
++        self.remote_song_title = self.remote_bpm = None
++        self.current_section_title = "Nenhuma seção"
++        self.set_channel_visible("loop", False)
++        self.set_channel_visible("fx", False)
++        self.rebuild_tiles()
++        self.rebuild_sections()
++        self.timeline.set_track(0, [])
++        self.stage_notes.hide()
++        self.update_tiles()
++        self.update_key_bpm()
++        self.update_chord_display(0)
++
++    def select_song(self, index: int) -> None:
++        if not 0 <= index < len(self.current_songs):
++            return
++        song = self.database.song(int(self.current_songs[index]["id"]))
++        if not song:
++            return
++        self.cancel_countdown()
++        self.finish_event()
++        self.current_index = index
++        if self.performance_run_id is not None:
++            self.performance_event_id = self.database.start_performance_event(self.performance_run_id, song["id"])
++            self.performance_event_started_ms = int(time.monotonic() * 1000)
++        self.transpose_steps = 0
++        self.live_bpm = None
++        self.load_song_data(song)
++        self.update_tiles()
++        self.song_area.ensureWidgetVisible(self.tiles[index])
++
++    def step_song(self, direction: int) -> None:
++        target = self.current_index + direction
++        if 0 <= target < len(self.current_songs):
++            self.select_song(target)
++
++    def song_signature(self, song: Any) -> tuple:
++        keys = ("title", "file_path", "bpm", "musical_key", "original_key", "loop_path", "loop_volume",
++                "stage_notes")
++        sections = tuple((row["name"], row["start_ms"]) for row in self.database.sections(song["id"]))
++        return (
++            *(song[key] for key in keys), sections, len(self.database.song_chords(song["id"])),
++            Path(str(song["file_path"])).is_file(),
++        )
++
++    def load_song_data(self, song: Any, reload_audio: bool = True) -> None:
++        self.song = song
++        self.signature = self.song_signature(song)
++        self.current_sections = self.database.sections(song["id"])
++        self.current_chords = self.database.song_chords(song["id"])
++        self.remote_song_title = song["title"]
++
++        original = song["original_key"] or song["musical_key"] or ""
++        self.custom_key = song["musical_key"] or original
++        self.song_key_delta = key_delta(original, self.custom_key)
++
++        duration = int(song["duration_ms"] or 0)
++        if reload_audio:
++            audio = Path(str(song["file_path"] or ""))
++            audio_path = audio if audio.is_file() else None
++            if not duration:
++                last = self.current_sections[-1]["start_ms"] if self.current_sections else 0
++                duration = max(last + 30_000, 180_000)
++            self.transport.load(audio_path, duration)
++            self.set_channel_visible("fx", audio_path is not None)
++
++        loop_path = song["loop_path"] or ""
++        self.set_channel_visible("loop", bool(loop_path))
++        loop_file = loops.loop_file(loop_path) if loop_path else None
++        self.loop_player.load(loop_file)
++        if loop_path:
++            if reload_audio:
++                volume = song["loop_volume"]
++                self.strips["loop"].fader.setValue(80 if volume is None else volume)
++            self.strips["loop"].set_missing(loop_file is None, f"Loop não encontrado: {loop_path}")
++
++        for layer, pad in self.pads.items():
++            path = pad_file(layer, self.custom_key)
++            pad.load(path)
++            self.strips[layer].set_missing(path is None, "Não há arquivo de pad para o tom desta música.")
++            pad.play()
++
++        self.stage_notes.setText(f"Notas: {song['stage_notes']}" if song["stage_notes"] else "")
++        self.stage_notes.setVisible(bool(song["stage_notes"]))
++        self.rebuild_sections()
++        self.timeline.set_track(
++            self.transport.duration(), [(row["name"], row["start_ms"]) for row in self.current_sections]
++        )
++        self.update_key_bpm()
++        self.apply_mix()
++        self.on_position_changed(self.transport.position())
++        if self.transport.is_playing():
++            self.loop_player.play()
++            self.sync_metronome()
++
++    def reload_if_changed(self) -> None:
++        """Aplica edições feitas em outras abas (loop, seções, MP3, BPM, tom)."""
++        if not self.song:
++            return
++        song = self.database.song(int(self.song["id"]))
++        if not song or self.song_signature(song) == self.signature:
++            return
++        audio = Path(str(song["file_path"]))
++        audio_changed = str(song["file_path"]) != str(self.song["file_path"]) or (
++            audio.is_file() != self.transport.has_audio
++        )
++        self.current_songs = self.database.setlist_songs(self.setlist_combo.currentData())
++        self.rebuild_tiles()
++        self.live_bpm = None
++        self.load_song_data(song, reload_audio=audio_changed or not self.transport.is_playing())
++        self.update_tiles()
++
++    def refresh_song_metadata(self, song_id: int) -> None:
++        if any(song["id"] == song_id for song in self.current_songs):
++            self.reload_if_changed()
++
++    def showEvent(self, event) -> None:
++        super().showEvent(event)
++        self.reload_if_changed()
++
++    def on_duration_found(self, duration_ms: int) -> None:
++        if not self.song:
++            return
++        self.database.update_song_duration(int(self.song["id"]), duration_ms)
++        self.timeline.set_track(duration_ms, self.timeline.sections)
++
++    # ---------- seções ----------
++    def rebuild_sections(self) -> None:
++        while self.section_column.count():
++            widget = self.section_column.takeAt(0).widget()
++            if widget:
++                widget.hide()
++                widget.deleteLater()
++        self.section_buttons = []
++        self.active_section_index = -1
++        for section in self.current_sections:
++            control = button(f"{section['name']}\nInício: {format_time(section['start_ms'])}")
++            control.clicked.connect(lambda _=False, start=section["start_ms"]: self.seek(start))
++            self.section_column.addWidget(control)
++            self.section_buttons.append(control)
++        if not self.current_sections:
++            self.section_column.addWidget(label("Nenhuma seção. Adicione na aba Marcadores.", "muted"))
++        self.highlight_section(self.section_at(0))
++
++    def section_at(self, position_ms: int) -> int:
++        active = 0 if self.current_sections else -1
++        for index, section in enumerate(self.current_sections):
++            if position_ms >= section["start_ms"]:
++                active = index
++        return active
++
++    def highlight_section(self, active: int) -> None:
++        if active == self.active_section_index or len(self.section_buttons) != len(self.current_sections):
++            return
++        self.active_section_index = active
++        for index, control in enumerate(self.section_buttons):
++            color = section_color(self.current_sections[index]["name"])
++            background = color if index == active else "#20252d"
++            control.setStyleSheet(
++                f"QPushButton {{ background: {background}; border: 2px solid {color}; border-radius: 8px; "
++                "text-align: left; padding: 7px 12px; color: white; font-weight: 700; }"
++            )
++        if active >= 0:
++            self.current_section_title = self.current_sections[active]["name"]
++            self.section_area.ensureWidgetVisible(self.section_buttons[active])
++
++    def navigate_section(self, direction: int) -> None:
++        if not self.current_sections:
++            return
++        position = self.transport.position()
++        starts = [section["start_ms"] for section in self.current_sections]
++        if direction > 0:
++            target = next((start for start in starts if start > position + 500), starts[-1])
++        else:
++            previous = [start for start in starts if start < position - 500]
++            target = previous[-1] if previous else starts[0]
++        self.seek(target)
++
++    def seek(self, position_ms: int) -> None:
++        # Atualiza a seção antes, para o "Loop seção" não puxar o salto de volta.
++        self.highlight_section(self.section_at(position_ms))
++        self.transport.seek(position_ms)
++
++    def set_loop_section(self, enabled: bool) -> None:
++        self.loop_section = enabled
++
++    # ---------- transporte ----------
++    def start_playback(self) -> None:
++        self.play_button.setChecked(self.transport.is_playing())
++        if self.countdown_active or not self.song:
++            return
++        if self.transport.position() <= 250:
++            self.countdown_active = True
++            bpm = self.current_song_bpm()
++            beat = max(100, int(60000 / bpm)) if bpm else 800
++            self.sync_metronome()
++            self.countdown_overlay.setGeometry(self.window().rect())
++            self.countdown_overlay.start(beat * 2)
++            return
++        self.transport.play()
++
++    def finish_countdown(self) -> None:
++        self.countdown_active = False
++        self.transport.seek(0)
++        self.transport.play()
++
++    def cancel_countdown(self) -> None:
++        if self.countdown_active:
++            self.countdown_active = False
++            self.countdown_overlay.cancel()
++            self.metronome_timer.stop()
++
++    def pause(self) -> None:
++        self.cancel_countdown()
++        self.transport.pause()
++
++    def stop(self) -> None:
++        self.cancel_countdown()
++        self.transport.stop()
++        self.loop_player.player.stop()
++        self.highlight_section(self.section_at(0))
++
++    def toggle_play_pause(self) -> None:
++        if self.transport.is_playing() or self.countdown_active:
++            self.pause()
++        else:
++            self.start_playback()
++
++    def on_playing_changed(self, playing: bool) -> None:
++        self.remote_playing = playing
++        self.play_button.setChecked(playing)
++        if playing:
++            self.loop_player.play()
++            self.sync_metronome()
++        else:
++            self.loop_player.player.pause()
++            self.metronome_timer.stop()
++        self.update_tiles()
++
++    def on_position_changed(self, position_ms: int) -> None:
++        self.current_position_ms = position_ms
++        if self.loop_section and self.transport.is_playing() and self.active_section_index >= 0:
++            following = self.current_sections[self.active_section_index + 1:]
++            end = following[0]["start_ms"] if following else self.transport.duration()
++            if position_ms >= end - 60:
++                self.transport.seek(self.current_sections[self.active_section_index]["start_ms"])
++                return
++        self.timeline.set_position(position_ms)
++        self.highlight_section(self.section_at(position_ms))
++        self.update_chord_display(position_ms)
++
++    # ---------- metrônomo, BPM e tom ----------
++    def current_song_bpm(self) -> float | None:
++        if self.live_bpm is not None:
++            return self.live_bpm
++        return float(self.song["bpm"]) if self.song and self.song["bpm"] else None
++
++    def sync_metronome(self) -> None:
++        bpm = self.current_song_bpm()
++        if not bpm or bpm <= 0:
++            self.metronome_timer.stop()
++            return
++        interval = max(100, int(60000 / bpm))
++        if not self.metronome_timer.isActive():
++            self.metronome_tick()
++            self.metronome_timer.start(interval)
++        elif self.metronome_timer.interval() != interval:
++            self.metronome_timer.setInterval(interval)
++
++    def metronome_tick(self) -> None:
++        self.beat_indicator.setStyleSheet("color: #facc15; font-size: 18px;")
++        QTimer.singleShot(110, lambda: self.beat_indicator.setStyleSheet("color: #475569; font-size: 18px;"))
++        if self.mixer.gain("click") > 0:
++            self.click_sounds[self.click_index].play()
++            self.click_index = (self.click_index + 1) % len(self.click_sounds)
++
++    def change_live_bpm(self, delta: int) -> None:
++        current = self.current_song_bpm()
++        if current is None:
++            return
++        self.live_bpm = max(20.0, min(300.0, current + delta))
++        self.update_key_bpm()
++        if self.metronome_timer.isActive():
++            self.sync_metronome()
++
++    def change_transposition(self, steps: int) -> None:
++        self.transpose_steps = max(-12, min(12, self.transpose_steps + steps))
++        self.update_key_bpm()
++        self.update_chord_display(self.current_position_ms)
++
++    def update_key_bpm(self) -> None:
++        key = transpose_chord(self.custom_key, self.transpose_steps) if self.custom_key else "—"
++        shift = f" ({self.transpose_steps:+d})" if self.transpose_steps else ""
++        bpm = self.current_song_bpm()
++        self.remote_bpm = bpm
++        self.key_label.setText(f"Tom: {key}{shift}")
++        self.bpm_label.setText(f"BPM: {bpm:g}" if bpm else "BPM: —")
++
++    def update_chord_display(self, position_ms: int) -> None:
++        if not self.current_chords:
++            self.chord_label.setText("")
++            self.next_chords_label.setText("Sem cifras para esta música" if self.song else "")
++            return
++        active = 0
++        for index, chord in enumerate(self.current_chords):
++            if position_ms >= chord["start_seconds"] * 1000:
++                active = index
++        shift = self.song_key_delta + self.transpose_steps
++        notes = [transpose_chord(c["note_fmt"], shift) for c in self.current_chords[active:active + 5]]
++        self.chord_label.setText(notes[0])
++        self.next_chords_label.setText("Próximas:  " + ("   ".join(notes[1:]) or "—"))
++
++    # ---------- controle remoto, atalhos e encerramento ----------
++    def remote_state(self) -> dict[str, Any]:
++        return {
++            "song": self.remote_song_title,
++            "position_ms": self.current_position_ms,
++            "section": self.current_section_title,
++            "key": self.custom_key or None,
++            "bpm": self.remote_bpm,
++            "playing": self.remote_playing,
++        }
++
++    def handle_remote_action(self, action: str) -> None:
++        callback = {
++            "play": self.start_playback,
++            "pause": self.pause,
++            "stop": self.stop,
++            "next-section": lambda: self.navigate_section(1),
++            "previous-section": lambda: self.navigate_section(-1),
++            "next-song": lambda: self.step_song(1),
++            "previous-song": lambda: self.step_song(-1),
++        }.get(action)
++        if callback:
++            callback()
++
++    def navigate_song_on_double_press(self, direction: int) -> None:
++        now = time.monotonic()
++        if now - self.last_horizontal_key <= 0.35:
++            self.step_song(direction)
++            self.last_horizontal_key = 0.0
++        else:
++            self.last_horizontal_key = now
++
++    def finish_event(self) -> None:
++        if self.performance_event_id is not None:
++            elapsed = max(0, int(time.monotonic() * 1000) - self.performance_event_started_ms)
++            self.database.finish_performance_event(self.performance_event_id, elapsed)
++            self.performance_event_id = None
++
++    def shutdown(self) -> None:
++        self.cancel_countdown()
++        self.transport.stop()
++        for player in (*self.pads.values(), self.loop_player):
++            player.player.stop()
++        if self.remote_server is not None:
++            self.remote_server.close()
++            self.remote_server = None
++        self.finish_event()
++        if self.performance_run_id is not None:
++            elapsed = max(0, int(time.monotonic() * 1000) - self.performance_started_ms)
++            self.database.finish_performance(self.performance_run_id, elapsed)
++            self.performance_run_id = None
+diff --git a/live_widgets.py b/live_widgets.py
+new file mode 100644
+index 0000000..c1e3e9b
+--- /dev/null
++++ b/live_widgets.py
+@@ -0,0 +1,275 @@
++"""Componentes visuais da tela Ao vivo."""
++from __future__ import annotations
++
++from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
++from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
++from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
++
++try:
++    from .common import format_time, section_color
++except ImportError:
++    from common import format_time, section_color
++
++ACCENT = "#19c3a6"
++
++LIVE_STYLE = f"""
++QWidget#livePage {{ background: #121519; }}
++QWidget#livePage QLabel {{ background: transparent; color: #f4f4f5; }}
++QFrame#panel {{ background: #1a1e24; border: 1px solid #2c323a; border-radius: 12px; }}
++QFrame#strip {{ background: #222730; border: 1px solid #333a45; border-radius: 10px; }}
++QFrame#strip QWidget {{ background: transparent; }}
++QWidget#livePage QScrollArea, QWidget#sectionList, QWidget#songRow {{ background: transparent; border: 0; }}
++QLabel#heading {{ font-size: 13px; font-weight: 800; }}
++QWidget#livePage QLabel#muted {{ color: #98a2b0; }}
++QWidget#livePage QComboBox {{ background: #222730; color: #f4f4f5; border: 1px solid #3a424e;
++  border-radius: 8px; padding: 6px 12px; }}
++QWidget#livePage QComboBox QAbstractItemView {{ background: #222730; color: #f4f4f5; }}
++QWidget#livePage QPushButton#key, QWidget#livePage QPushButton#mute, QWidget#livePage QPushButton#solo {{ background: #2a303a; border: 1px solid #414a57; border-radius: 6px;
++  color: #f4f4f5; padding: 5px 8px; font-weight: 700; }}
++QWidget#livePage QPushButton#key:checked {{ background: {ACCENT}; color: #06201b; border-color: {ACCENT}; }}
++QWidget#livePage QPushButton#mute:checked {{ background: #ef4444; color: white; border-color: #ef4444; }}
++QWidget#livePage QPushButton#solo:checked {{ background: #facc15; color: #211a02; border-color: #facc15; }}
++QWidget#livePage QPushButton#transport {{ background: #2a303a; border: 1px solid #414a57; border-radius: 19px;
++  color: #f4f4f5;
++  min-width: 38px; max-width: 38px; min-height: 38px; max-height: 38px; padding: 0; font-size: 14px; }}
++QWidget#livePage QPushButton#transport:checked {{ background: {ACCENT}; color: #06201b; }}
++QSlider#fader {{ background: transparent; }}
++QSlider#fader::groove:vertical {{ width: 8px; background: #0f1216; border: 1px solid #404856; border-radius: 4px; }}
++QSlider#fader::add-page:vertical {{ background: #3b82f6; border-radius: 4px; }}
++QSlider#fader::sub-page:vertical {{ background: #0f1216; border-radius: 4px; }}
++QSlider#fader::handle:vertical {{ height: 14px; margin: 0 -12px; background: #cbd2dc;
++  border: 1px solid #6b7482; border-radius: 4px; }}
++"""
++
++
++def label(text: str = "", name: str = "") -> QLabel:
++    widget = QLabel(text)
++    widget.setTextFormat(Qt.TextFormat.PlainText)
++    widget.setObjectName(name)
++    return widget
++
++
++def button(text: str, name: str = "key", tooltip: str = "", checkable: bool = False) -> QPushButton:
++    widget = QPushButton(text)
++    widget.setObjectName(name)
++    widget.setToolTip(tooltip)
++    widget.setCheckable(checkable)
++    widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # preserva os atalhos de teclado
++    return widget
++
++
++class ChannelStrip(QFrame):
++    volume_changed = Signal(str, int)
++    mute_changed = Signal(str, bool)
++    solo_changed = Signal(str, bool)
++
++    def __init__(self, channel: str, title: str) -> None:
++        super().__init__()
++        self.channel = channel
++        self.setObjectName("strip")
++        self.setMinimumWidth(92)
++        name = label(title, "heading")
++        name.setAlignment(Qt.AlignmentFlag.AlignCenter)
++        name.setWordWrap(True)
++        self.status = label("", "muted")
++        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
++        self.fader = QSlider(Qt.Orientation.Vertical)
++        self.fader.setObjectName("fader")
++        self.fader.setRange(0, 100)
++        self.fader.setMinimumHeight(40)
++        self.fader.setFocusPolicy(Qt.FocusPolicy.NoFocus)
++        self.fader.setAccessibleName(f"Volume de {title}")
++        self.mute = button("M", "mute", f"Silenciar {title}", True)
++        self.solo = button("S", "solo", f"Solo de {title}", True)
++        buttons = QHBoxLayout()
++        buttons.setSpacing(4)
++        buttons.addWidget(self.mute)
++        buttons.addWidget(self.solo)
++        layout = QVBoxLayout(self)
++        layout.setContentsMargins(6, 8, 6, 8)
++        layout.addWidget(name)
++        layout.addWidget(self.fader, 1, Qt.AlignmentFlag.AlignHCenter)
++        layout.addWidget(self.status)
++        layout.addLayout(buttons)
++        self.fader.valueChanged.connect(self._on_volume)
++        self.mute.toggled.connect(lambda on: self.mute_changed.emit(channel, on))
++        self.solo.toggled.connect(lambda on: self.solo_changed.emit(channel, on))
++
++    def _on_volume(self, value: int) -> None:
++        self.status.setText(f"{value}%")
++        self.volume_changed.emit(self.channel, value)
++
++    def set_missing(self, missing: bool, reason: str = "") -> None:
++        self.fader.setEnabled(not missing)
++        self.status.setText("Sem arquivo" if missing else f"{self.fader.value()}%")
++        self.setToolTip(reason if missing else "")
++
++
++class Timeline(QWidget):
++    """Trilha com uma bolinha por seção e o cursor de progresso."""
++
++    seek_requested = Signal(int)
++
++    def __init__(self) -> None:
++        super().__init__()
++        self.duration_ms = 0
++        self.position_ms = 0
++        self.sections: list[tuple[str, int]] = []
++        self.setFixedHeight(46)
++        self.setCursor(Qt.CursorShape.PointingHandCursor)
++
++    def set_track(self, duration_ms: int, sections: list[tuple[str, int]]) -> None:
++        self.duration_ms, self.sections = duration_ms, sections
++        self.update()
++
++    def set_position(self, position_ms: int) -> None:
++        self.position_ms = position_ms
++        self.update()
++
++    def _x(self, position_ms: int) -> float:
++        ratio = min(1.0, position_ms / self.duration_ms) if self.duration_ms else 0.0
++        return 10 + ratio * (self.width() - 20)
++
++    def mousePressEvent(self, event) -> None:
++        if not self.duration_ms:
++            return
++        x = event.position().x()
++        for _, start in self.sections:
++            if abs(self._x(start) - x) <= 9:
++                self.seek_requested.emit(start)
++                return
++        ratio = max(0.0, min(1.0, (x - 10) / max(1, self.width() - 20)))
++        self.seek_requested.emit(int(ratio * self.duration_ms))
++
++    def paintEvent(self, event) -> None:
++        painter = QPainter(self)
++        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
++        y = 14.0
++        cursor = self._x(self.position_ms)
++        painter.setPen(Qt.PenStyle.NoPen)
++        painter.setBrush(QColor("#3a424e"))
++        painter.drawRoundedRect(QRectF(10, y - 3, self.width() - 20, 6), 3, 3)
++        painter.setBrush(QColor("#3b82f6"))
++        painter.drawRoundedRect(QRectF(10, y - 3, cursor - 10, 6), 3, 3)
++        for name, start in self.sections:
++            painter.setBrush(QColor(section_color(name)))
++            painter.drawEllipse(QPointF(self._x(start), y), 6, 6)
++        painter.setPen(QPen(QColor("#ffffff"), 3))
++        painter.setBrush(QColor(ACCENT))
++        painter.drawEllipse(QPointF(cursor, y), 8, 8)
++        painter.setPen(QColor("#98a2b0"))
++        area = QRectF(4, 28, self.width() - 8, 18)
++        painter.drawText(area, Qt.AlignmentFlag.AlignLeft, "0:00")
++        painter.drawText(area, Qt.AlignmentFlag.AlignRight, format_time(self.duration_ms))
++        painter.setPen(QColor(ACCENT))
++        x = max(40.0, min(self.width() - 80.0, cursor - 20))
++        if 42 < cursor - 20 < self.width() - 82:  # não sobrepõe início e fim
++            painter.drawText(QRectF(x, 28, 40, 18), Qt.AlignmentFlag.AlignCenter, format_time(self.position_ms))
++
++
++class SongTile(QWidget):
++    clicked = Signal(int)
++
++    def __init__(self, index: int, title: str, details: str, meta: str, image: QPixmap | None) -> None:
++        super().__init__()
++        self.index, self.title, self.details, self.meta, self.image = index, title, details, meta, image
++        self.active = self.playing = False
++        self.setFixedSize(232, 128)
++        self.setToolTip(title)
++        self.setCursor(Qt.CursorShape.PointingHandCursor)
++
++    def set_state(self, active: bool, playing: bool) -> None:
++        if (active, playing) != (self.active, self.playing):
++            self.active, self.playing = active, playing
++            self.update()
++
++    def mousePressEvent(self, event) -> None:
++        self.clicked.emit(self.index)
++
++    def paintEvent(self, event) -> None:
++        painter = QPainter(self)
++        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
++        area = QRectF(self.rect()).adjusted(2, 2, -2, -2)
++        clip = QPainterPath()
++        clip.addRoundedRect(area, 10, 10)
++        painter.setClipPath(clip)
++        painter.fillRect(area, QColor("#2a303a"))
++        font = QFont(painter.font())
++        if self.image:
++            painter.drawPixmap(
++                (self.width() - self.image.width()) // 2, (self.height() - self.image.height()) // 2, self.image
++            )
++        else:
++            font.setPixelSize(40)
++            painter.setFont(font)
++            painter.setPen(QColor("#77818f"))
++            painter.drawText(area.adjusted(0, 0, 0, -36), Qt.AlignmentFlag.AlignCenter, "♫")
++        shade = QLinearGradient(0, self.height() - 100, 0, self.height())
++        shade.setColorAt(0, QColor(0, 0, 0, 0))
++        shade.setColorAt(1, QColor(0, 0, 0, 235))
++        painter.fillRect(area, shade)
++        for text, y, size, bold, color in (
++            (self.title, self.height() - 58, 14, True, "#ffffff"),
++            (self.details, self.height() - 38, 11, False, "#c9d0d9"),
++            (self.meta + ("  ▶ Reproduzindo" if self.playing else ""), self.height() - 22, 11, self.playing,
++             ACCENT if self.playing else "#c9d0d9"),
++        ):
++            font.setPixelSize(size)
++            font.setBold(bold)
++            painter.setFont(font)
++            painter.setPen(QColor(color))
++            fitted = painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, self.width() - 20)
++            painter.drawText(QRectF(11, y, self.width() - 20, 18), Qt.AlignmentFlag.AlignVCenter, fitted)
++        painter.setClipping(False)
++        painter.setBrush(Qt.BrushStyle.NoBrush)
++        painter.setPen(QPen(QColor(ACCENT if self.active else "#333a45"), 3 if self.active else 1))
++        painter.drawRoundedRect(area, 10, 10)
++
++
++class CountdownOverlay(QWidget):
++    """Contagem visual 1-2-3-4 antes do início da música."""
++
++    finished = Signal()
++
++    def __init__(self, parent: QWidget) -> None:
++        super().__init__(parent)
++        self.counter = 1
++        self.timer = QTimer(self)
++        self.timer.timeout.connect(self.advance)
++        self.label = QLabel("1", self)
++        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
++        self.label.setStyleSheet(
++            "QLabel { color: white; font-size: 180px; font-weight: 800; "
++            "background-color: rgba(15, 23, 42, 225); border-radius: 24px; }"
++        )
++        self.setStyleSheet("background-color: rgba(2, 6, 23, 185);")
++        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
++        self.hide()
++
++    def start(self, interval_ms: int) -> None:
++        self.counter = 1
++        self.label.setText("1")
++        self.show()
++        self.raise_()
++        self.center()
++        self.timer.start(interval_ms)
++
++    def cancel(self) -> None:
++        self.timer.stop()
++        self.hide()
++
++    def advance(self) -> None:
++        if self.counter >= 4:
++            self.cancel()
++            self.finished.emit()
++            return
++        self.counter += 1
++        self.label.setText(str(self.counter))
++
++    def center(self) -> None:
++        width, height = min(320, self.width()), min(240, self.height())
++        self.label.setGeometry((self.width() - width) // 2, (self.height() - height) // 2, width, height)
++
++    def resizeEvent(self, event) -> None:
++        super().resizeEvent(event)
++        self.center()
