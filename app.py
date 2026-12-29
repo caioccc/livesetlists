@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QProgressBar,
@@ -116,6 +117,48 @@ def section_color(name: str) -> str:
 def format_time(milliseconds: int) -> str:
     total_seconds = max(0, milliseconds) // 1000
     return f"{total_seconds // 60}:{total_seconds % 60:02d}"
+
+
+def build_default_thumbnail(title: str, width: int = 320, height: int = 180) -> QPixmap:
+    pixmap = QPixmap(width, height)
+    pixmap.fill(QColor("#27272a"))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    painter.setPen(QColor("#3f3f46"))
+    painter.drawRect(0, 0, width - 1, height - 1)
+    painter.setPen(QColor("#fafafa"))
+    font = QFont()
+    font.setPointSize(13)
+    font.setBold(True)
+    painter.setFont(font)
+    display_text = (title or "SEM TÍTULO").strip().upper()
+    painter.drawText(
+        pixmap.rect().adjusted(16, 12, -16, -12),
+        Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+        display_text,
+    )
+    painter.end()
+    return pixmap
+
+
+def song_thumbnail_pixmap(
+    title: str,
+    thumbnail_path: str | None = None,
+    width: int = 320,
+    height: int = 180,
+) -> QPixmap:
+    if thumbnail_path:
+        path = Path(thumbnail_path)
+        if path.exists():
+            loaded = QPixmap(str(path))
+            if not loaded.isNull():
+                return loaded.scaled(
+                    width,
+                    height,
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+    return build_default_thumbnail(title, width, height)
 
 
 def sync_id_for_file(file_path: str) -> str:
@@ -257,6 +300,11 @@ class Database:
             self.connection.execute(
                 "UPDATE songs SET original_key = musical_key WHERE musical_key IS NOT NULL"
             )
+        if "source" not in song_columns:
+            self.connection.execute("ALTER TABLE songs ADD COLUMN source TEXT DEFAULT 'youtube'")
+            self.connection.execute(
+                "UPDATE songs SET source = 'youtube' WHERE source IS NULL OR source = ''"
+            )
         if "stage_notes" not in song_columns:
             self.connection.execute("ALTER TABLE songs ADD COLUMN stage_notes TEXT DEFAULT ''")
         if "loop_path" not in song_columns:
@@ -358,6 +406,97 @@ class Database:
 
     def song(self, song_id: int) -> sqlite3.Row | None:
         return self.connection.execute("SELECT * FROM songs WHERE id = ?", (song_id,)).fetchone()
+
+    def create_song(
+        self,
+        title: str,
+        artist: str = "",
+        bpm: float | None = None,
+        musical_key: str | None = None,
+        thumbnail: str | None = None,
+    ) -> int:
+        placeholder_path = f"created://{uuid.uuid4()}"
+        cursor = self.connection.execute(
+            """
+            INSERT INTO songs (file_path, title, artist, bpm, musical_key, original_key, thumbnail, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'created')
+            """,
+            (
+                placeholder_path,
+                title.strip(),
+                artist.strip(),
+                bpm,
+                (musical_key or "").strip() or None,
+                (musical_key or "").strip() or None,
+                (thumbnail or "").strip() or None,
+            ),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def create_youtube_song(self, metadata: dict[str, Any], audio_path: str | None = None) -> int:
+        video_id = str(metadata.get("video_id") or metadata.get("id") or "").strip()
+        if not video_id:
+            raise ValueError("YouTube ID não informado.")
+        existing = self.connection.execute(
+            "SELECT id FROM songs WHERE youtube_id = ?", (video_id,)
+        ).fetchone()
+        if existing:
+            song_id = int(existing["id"])
+            if audio_path:
+                self.connection.execute(
+                    "UPDATE songs SET file_path = ?, sync_id = ? WHERE id = ?",
+                    (audio_path, sync_id_for_file(audio_path), song_id)
+                )
+            self.connection.execute(
+                "UPDATE songs SET title = ?, artist = ?, youtube_url = ?, thumbnail = ?, source = 'youtube' WHERE id = ?",
+                (metadata.get("title") or "Sem título", metadata.get("channel") or "",
+                 metadata.get("url") or f"https://www.youtube.com/watch?v={video_id}",
+                 metadata.get("thumbnail_path") or metadata.get("thumbnail"), song_id),
+            )
+            self.connection.commit()
+            return song_id
+        file_path = audio_path or f"youtube://{video_id}"
+        cursor = self.connection.execute(
+            """INSERT INTO songs
+               (file_path, title, artist, duration_ms, youtube_id, youtube_url, thumbnail, source, sync_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube', ?)""",
+            (file_path, metadata.get("title") or "Sem título", metadata.get("channel") or "",
+             int(float(metadata.get("duration") or 0) * 1000), video_id,
+             metadata.get("url") or f"https://www.youtube.com/watch?v={video_id}",
+             metadata.get("thumbnail_path") or metadata.get("thumbnail"),
+             sync_id_for_file(file_path)),
+        )
+        self.connection.commit()
+        return int(cursor.lastrowid)
+
+    def update_song_details(
+        self,
+        song_id: int,
+        title: str,
+        artist: str,
+        bpm: float | None,
+        original_key: str | None,
+        custom_key: str | None,
+        thumbnail: str | None,
+    ) -> None:
+        self.connection.execute(
+            """
+            UPDATE songs
+            SET title = ?, artist = ?, bpm = ?, original_key = ?, musical_key = ?, thumbnail = ?
+            WHERE id = ?
+            """,
+            (
+                title.strip(),
+                artist.strip(),
+                bpm,
+                (original_key or "").strip() or None,
+                (custom_key or "").strip() or None,
+                (thumbnail or "").strip() or None,
+                song_id,
+            ),
+        )
+        self.connection.commit()
 
     def delete_songs(self, song_ids: list[int]) -> int:
         ids = [int(song_id) for song_id in song_ids]
@@ -461,8 +600,8 @@ class Database:
         cursor = self.connection.execute(
             """
             INSERT INTO songs
-                (file_path, title, artist, youtube_id, youtube_url, thumbnail, sync_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (file_path, title, artist, youtube_id, youtube_url, thumbnail, sync_id, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'youtube')
             """,
             (
                 str(path),
@@ -760,49 +899,91 @@ class DownloadWorker(QObject):
     finished = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, items: list[dict[str, Any]]) -> None:
+    def __init__(self, items: list[dict[str, Any]], download_mp3: bool = False) -> None:
         super().__init__()
         self.items = items
+        self.download_mp3 = download_mp3
+
+    @staticmethod
+    def _download_thumbnail(item: dict[str, Any]) -> str | None:
+        urls = []
+        if item.get("thumbnail"):
+            urls.append(str(item["thumbnail"]).strip())
+        video_id = str(item.get("video_id") or "").strip()
+        if video_id:
+            urls.extend([
+                f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+                f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            ])
+        target_dir = APP_DIR / "thumbnails"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for url in dict.fromkeys(urls):
+            try:
+                response = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+                response.raise_for_status()
+                if not response.headers.get("Content-Type", "").startswith("image/") or len(response.content) < 1024:
+                    continue
+                content_type = response.headers.get("Content-Type", "image/jpeg").split(";")[0]
+                extension = {"image/png": ".png", "image/webp": ".webp", "image/jpeg": ".jpg"}.get(content_type, ".jpg")
+                target = target_dir / f"{item['video_id']}{extension}"
+                target.write_bytes(response.content)
+                return str(target)
+            except Exception:
+                continue
+        return None
+
+    @staticmethod
+    def _download_audio(item: dict[str, Any]) -> str | None:
+        if yt_dlp is None:
+            raise RuntimeError("yt-dlp não está instalado; não é possível baixar o MP3.")
+        options = {
+            "format": "bestaudio/best",
+            "outtmpl": str(DOWNLOADS_DIR / "%(title).200s [%(id)s].%(ext)s"),
+            "noplaylist": True, "quiet": True, "no_warnings": True,
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+        }
+        with yt_dlp.YoutubeDL(options) as downloader:
+            downloader.download([item.get("url") or f"https://www.youtube.com/watch?v={item['video_id']}"])
+        matches = [path for path in DOWNLOADS_DIR.glob("*.mp3") if youtube_id_from_filename(path.name) == item["video_id"]]
+        return str(max(matches, key=lambda path: path.stat().st_mtime)) if matches else None
 
     def run(self) -> None:
+        processed: list[dict[str, Any]] = []
         try:
-            if yt_dlp is not None:
-                total = len(self.items)
-                for index, item in enumerate(self.items):
-                    video_id = item.get("video_id") or item.get("id")
-                    if not video_id:
-                        raise RuntimeError("Item sem ID do YouTube.")
-                    self.progress.emit({"status": "baixando", "completed": index, "total": total})
-                    options = {
-                        "format": "bestaudio/best",
-                        "outtmpl": str(DOWNLOADS_DIR / "%(title).200s [%(id)s].%(ext)s"),
-                        "noplaylist": True,
-                        "quiet": True,
-                        "no_warnings": True,
-                        "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+            total = len(self.items)
+            for index, original in enumerate(self.items):
+                item = dict(original)
+                video_id = str(item.get("video_id") or item.get("id") or "").strip()
+                if not video_id:
+                    raise RuntimeError("Item sem ID do YouTube.")
+                item["video_id"] = video_id
+                item["url"] = item.get("url") or f"https://www.youtube.com/watch?v={video_id}"
+                self.progress.emit({"status": "processando informações", "completed": index, "total": total})
+                item["thumbnail_path"] = self._download_thumbnail(item)
+                item["audio_path"] = None
+                item["audio_error"] = None
+                if self.download_mp3:
+                    try:
+                        item["audio_path"] = self._download_audio(item)
+                        if not item["audio_path"]:
+                            item["audio_error"] = "O yt-dlp não retornou um arquivo MP3."
+                    except Exception as exc:
+                        item["audio_error"] = str(exc)
+                try:
+                    # Consulta sempre executada, mesmo se o download do MP3 falhar ou estiver desativado.
+                    chordify = fetch_chordify(video_id)
+                    item["chordify"] = {
+                        "bpm": chordify.get("bpm"),
+                        "musical_key": chordify.get("musical_key") or "",
+                        "chords": chordify.get("chords") or [],
                     }
-                    with yt_dlp.YoutubeDL(options) as downloader:
-                        downloader.download([f"https://www.youtube.com/watch?v={video_id}"])
-                self.progress.emit({"status": "completed", "completed": total, "total": total})
-                self.finished.emit({"status": "completed"})
-                return
-            response = requests.post(f"{API_URL}/api/download", json={"items": self.items}, timeout=30)
-            payload = response.json()
-            if not response.ok:
-                raise RuntimeError(payload.get("detail", "Falha ao create download."))
-            job_id = payload["job_id"]
-            while True:
-                status_response = requests.get(f"{API_URL}/api/download/{job_id}", timeout=30)
-                status = status_response.json()
-                if not status_response.ok:
-                    raise RuntimeError(status.get("detail", "Falha ao consultar download."))
-                self.progress.emit(status)
-                if status["status"] in {"completed", "failed"}:
-                    if status["status"] == "failed":
-                        raise RuntimeError(status.get("error") or "O download falhou.")
-                    self.finished.emit(status)
-                    return
-                QThread.sleep(1)
+                    item["chordify_error"] = None
+                except Exception as exc:
+                    item["chordify"] = None
+                    item["chordify_error"] = str(exc)
+                processed.append(item)
+                self.progress.emit({"status": "concluído", "completed": index + 1, "total": total})
+            self.finished.emit({"status": "completed", "items": processed, "download_mp3": self.download_mp3})
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -838,8 +1019,12 @@ class SearchPage(QWidget):
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Artista, música ou gênero")
         self.search_button = QPushButton("Buscar")
-        self.download_button = QPushButton("Baixar selecionados")
-        self.status_label = QLabel("Busca e download locais com yt-dlp (sem Docker)")
+        self.download_button = QPushButton("Adicionar músicas selecionadas")
+        self.download_mp3_switch = QCheckBox("Baixar também o MP3")
+        self.download_mp3_switch.setChecked(False)
+        self.download_mp3_switch.hide()
+        self.download_mp3_switch.setStyleSheet("QCheckBox { spacing: 10px; font-size: 13px; padding: 6px; } QCheckBox::indicator { width: 22px; height: 22px; } QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #71717a; border-radius: 5px; } QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #22c55e; border-radius: 5px; }")
+        self.status_label = QLabel("Busque no YouTube; os dados do Chordify serão consultados ao adicionar.")
         self.cards = QVBoxLayout()
         self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
         content = QWidget()
@@ -852,6 +1037,7 @@ class SearchPage(QWidget):
         top.addWidget(self.search_button)
         actions = QHBoxLayout()
         actions.addWidget(self.download_button)
+        actions.addWidget(self.download_mp3_switch)
         actions.addWidget(self.status_label)
         actions.addStretch()
         layout = QVBoxLayout(self)
@@ -902,35 +1088,53 @@ class SearchPage(QWidget):
         self.results = items
         for item in items:
             card = QFrame()
-            card.setFrameShape(QFrame.Shape.StyledPanel)
+            card.setObjectName("SearchResultCard")
+            card.setCursor(Qt.CursorShape.PointingHandCursor)
+            card.setStyleSheet("QFrame#SearchResultCard { background: #1c1c20; border: 1px solid #34343b; border-radius: 10px; } QFrame#SearchResultCard:hover { border: 1px solid #71717a; } QFrame#SearchResultCard[selected=\"true\"] { background: #202b28; border: 1px solid #22a06b; }")
             row = QHBoxLayout(card)
+            row.setContentsMargins(12, 10, 12, 10)
             checkbox = QCheckBox()
             checkbox.setProperty("video_id", item["id"])
+            checkbox.setFixedSize(30, 34)
+            checkbox.setStyleSheet("QCheckBox { spacing: 0; } QCheckBox::indicator { width: 22px; height: 22px; } QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #a1a1aa; border-radius: 5px; } QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #4ade80; border-radius: 5px; }")
             thumbnail = QLabel()
             thumbnail.setFixedSize(160, 90)
             thumbnail.setScaledContents(True)
+            thumbnail.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             try:
-                image = requests.get(item.get("thumbnail", ""), timeout=10)
+                image = requests.get(item.get("thumbnail", ""), timeout=10, headers={"User-Agent": "Mozilla/5.0"})
+                image.raise_for_status()
                 pixmap = QPixmap()
                 pixmap.loadFromData(image.content)
-                thumbnail.setPixmap(pixmap)
+                if not pixmap.isNull(): thumbnail.setPixmap(pixmap)
             except requests.RequestException:
-                pass
+                thumbnail.setPixmap(build_default_thumbnail(item.get("title", ""), 160, 90))
             text = QVBoxLayout()
-            title = QLabel(item.get("title", "Sem título"))
-            title.setWordWrap(True)
-            channel = QLabel(
-                f"{item.get('channel', 'Canal desconhecido')} · {self.format_duration(item.get('duration'))}"
-            )
-            text.addWidget(title)
-            text.addWidget(channel)
-            text.addStretch()
-            row.addWidget(checkbox)
-            row.addWidget(thumbnail)
-            row.addLayout(text, 1)
+            title = QLabel(item.get("title", "Sem título")); title.setWordWrap(True)
+            title.setStyleSheet("font-size: 13px; font-weight: 600; color: #fafafa;")
+            channel = QLabel(f"{item.get('channel', 'Canal desconhecido')} · {self.format_duration(item.get('duration'))}")
+            channel.setStyleSheet("color: #a1a1aa;")
+            url_label = QLabel("YouTube · será consultado no Chordify ao adicionar")
+            url_label.setStyleSheet("color: #71717a; font-size: 10px;")
+            text.addWidget(title); text.addWidget(channel); text.addStretch(); text.addWidget(url_label)
+            row.addWidget(checkbox); row.addWidget(thumbnail); row.addLayout(text, 1)
+            checkbox.stateChanged.connect(lambda _state, c=card, cb=checkbox: c.setProperty("selected", cb.isChecked()))
+            checkbox.toggled.connect(self.update_selection_ui)
+            def toggle_card(event, cb=checkbox, selected_card=card):
+                if event.button() == Qt.MouseButton.LeftButton:
+                    cb.setChecked(not cb.isChecked())
+                    selected_card.setProperty("selected", cb.isChecked())
+                    selected_card.style().unpolish(selected_card); selected_card.style().polish(selected_card)
+            card.mousePressEvent = toggle_card
             self.cards.addWidget(card)
-        self.download_button.setEnabled(bool(items))
-        self.status_label.setText(f"{len(items)} resultados encontrados.")
+        self.download_button.setEnabled(False)
+        self.download_mp3_switch.hide()
+        self.status_label.setText(f"{len(items)} resultados encontrados. Clique na linha ou na caixa para selecionar.")
+
+    def update_selection_ui(self, *_: object) -> None:
+        has_selection = bool(self.selected_items())
+        self.download_mp3_switch.setVisible(has_selection)
+        self.download_button.setEnabled(has_selection)
 
     @staticmethod
     def format_duration(seconds: Any) -> str:
@@ -957,9 +1161,10 @@ class SearchPage(QWidget):
             self.status_label.setText(str(exc))
             return
         self.download_button.setEnabled(False)
-        self.status_label.setText("Entrando na fila...")
+        wants_mp3 = self.download_mp3_switch.isChecked()
+        self.status_label.setText("Processando YouTube e consultando Chordify..." + (" O MP3 também será baixado." if wants_mp3 else " Sem baixar MP3."))
         self.download_thread = QThread()
-        self.download_worker = DownloadWorker(items)
+        self.download_worker = DownloadWorker(items, download_mp3=wants_mp3)
         self.download_worker.moveToThread(self.download_thread)
         self.download_thread.started.connect(self.download_worker.run)
         self.download_worker.progress.connect(self.download_progress)
@@ -985,24 +1190,34 @@ class SearchPage(QWidget):
     def download_failed(self, message: str) -> None:
         self.status_label.setText(f"Falha: {message}")
 
-    def download_finished(self, _: dict[str, Any]) -> None:
-        imported = 0
-        for path in DOWNLOADS_DIR.glob("*.mp3"):
-            if not self.database.connection.execute(
-                "SELECT 1 FROM songs WHERE file_path = ?", (str(path),)
-            ).fetchone():
-                file_video_id = youtube_id_from_filename(path.name)
-                matching = next(
-                    (item for item in self.results if item["id"] == file_video_id),
-                    None,
-                )
-                if matching is not None:
-                    matching = {**matching, "video_id": matching.get("video_id") or matching.get("id")}
-                elif file_video_id:
-                    matching = {"video_id": file_video_id}
-                self.database.import_song(str(path), matching)
-                imported += 1
-        self.status_label.setText(f"Download concluído. {imported} música(s) adicionada(s) à biblioteca.")
+    def download_finished(self, result: dict[str, Any]) -> None:
+        items = result.get("items") or []
+        added = 0
+        chordify_ok = 0
+        errors = []
+        audio_errors = []
+        for item in items:
+            song_id = self.database.create_youtube_song(item, item.get("audio_path"))
+            chordify = item.get("chordify")
+            if chordify is not None:
+                self.database.update_chordify_metadata(song_id, chordify.get("bpm"), chordify.get("musical_key") or "")
+                if chordify.get("chords"):
+                    self.database.replace_chords(song_id, chordify["chords"])
+                chordify_ok += 1
+            elif item.get("chordify_error"):
+                errors.append(f"{item.get('title')}: {item['chordify_error']}")
+            if item.get("audio_error"):
+                audio_errors.append(f"{item.get('title')}: {item['audio_error']}")
+            added += 1
+        self.database.scan_downloads()
+        summary = f"{added} música(s) adicionada(s); Chordify: {chordify_ok}/{added}."
+        if result.get("download_mp3"):
+            summary += " MP3 solicitado."
+        if errors:
+            summary += " Algumas consultas ao Chordify falharam; veja os detalhes ao editar a música/marcadores."
+        if audio_errors:
+            summary += " Houve falha no MP3 de uma ou mais músicas; os dados do YouTube/Chordify foram mantidos."
+        self.status_label.setText(summary)
         self.song_downloaded.emit()
 
 
@@ -1160,10 +1375,259 @@ class CountdownOverlay(QWidget):
         )
 
 
+class SongFormDialog(QDialog):
+    """Modal para criar ou editar música (nome, artista, BPM, tom e thumbnail opcional)."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        title_text: str = "Criar música",
+        initial: sqlite3.Row | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title_text)
+        self.setMinimumWidth(420)
+        self.go_to_markers = False
+        self.thumbnail_path = (initial["thumbnail"] if initial and initial["thumbnail"] else "")
+
+        self.name_input = QLineEdit(initial["title"] if initial else "")
+        self.name_input.setPlaceholderText("Nome da música")
+        self.artist_input = QLineEdit(initial["artist"] if initial and initial["artist"] else "")
+        self.artist_input.setPlaceholderText("Artista")
+        self.bpm_input = QLineEdit(
+            str(int(initial["bpm"])) if initial and initial["bpm"] is not None else ""
+        )
+        self.bpm_input.setPlaceholderText("Ex.: 120")
+        self.original_key_input = QLineEdit(
+            initial["original_key"] if initial and initial["original_key"] else ""
+        )
+        self.original_key_input.setPlaceholderText("Ex.: E, Bm, G")
+        self.custom_key_input = QLineEdit(
+            initial["musical_key"] if initial and initial["musical_key"] else ""
+        )
+        self.custom_key_input.setPlaceholderText("Opcional (padrão igual ao original)")
+
+        self.preview_label = QLabel()
+        self.preview_label.setFixedSize(280, 158)
+        self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_label.setStyleSheet("border: 1px solid #3f3f46; border-radius: 8px;")
+        self.choose_thumb_button = QPushButton("Escolher thumbnail...")
+        self.choose_thumb_button.clicked.connect(self.choose_thumbnail)
+        self.clear_thumb_button = QPushButton("Usar padrão")
+        self.clear_thumb_button.clicked.connect(self.clear_thumbnail)
+        self.name_input.textChanged.connect(self.update_preview)
+
+        form = QFormLayout()
+        form.addRow("Nome:", self.name_input)
+        form.addRow("Artista:", self.artist_input)
+        form.addRow("BPM:", self.bpm_input)
+        form.addRow("Tom original:", self.original_key_input)
+        if initial is not None:
+            form.addRow("Tom customizado:", self.custom_key_input)
+
+        thumb_buttons = QHBoxLayout()
+        thumb_buttons.addWidget(self.choose_thumb_button)
+        thumb_buttons.addWidget(self.clear_thumb_button)
+        thumb_buttons.addStretch()
+
+        actions = QHBoxLayout()
+        cancel_btn = QPushButton("Cancelar")
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("Salvar")
+        save_btn.clicked.connect(self.accept_save)
+        markers_btn = QPushButton("Salvar e ir para marcações")
+        markers_btn.setStyleSheet(
+            "background-color: #10b981; color: #09090b; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
+        )
+        markers_btn.clicked.connect(self.accept_and_markers)
+        actions.addStretch()
+        actions.addWidget(cancel_btn)
+        actions.addWidget(save_btn)
+        actions.addWidget(markers_btn)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(QLabel("Thumbnail (opcional):"))
+        layout.addWidget(self.preview_label, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addLayout(thumb_buttons)
+        layout.addSpacing(8)
+        layout.addLayout(actions)
+        self.update_preview()
+
+    def update_preview(self) -> None:
+        self.preview_label.setPixmap(
+            song_thumbnail_pixmap(self.name_input.text() or "NOVA MÚSICA", self.thumbnail_path, 280, 158)
+        )
+
+    def choose_thumbnail(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Selecionar thumbnail", "", "Imagens (*.png *.jpg *.jpeg *.webp)"
+        )
+        if path:
+            self.thumbnail_path = path
+            self.update_preview()
+
+    def clear_thumbnail(self) -> None:
+        self.thumbnail_path = ""
+        self.update_preview()
+
+    def accept_save(self) -> None:
+        if not self.name_input.text().strip():
+            QMessageBox.warning(self, "Campo obrigatório", "Informe o nome da música.")
+            return
+        self.go_to_markers = False
+        self.accept()
+
+    def accept_and_markers(self) -> None:
+        if not self.name_input.text().strip():
+            QMessageBox.warning(self, "Campo obrigatório", "Informe o nome da música.")
+            return
+        self.go_to_markers = True
+        self.accept()
+
+    def values(self) -> dict[str, Any]:
+        bpm_text = self.bpm_input.text().strip().replace(",", ".")
+        bpm_val = float(bpm_text) if bpm_text else None
+        orig_key = self.original_key_input.text().strip() or None
+        custom_key = self.custom_key_input.text().strip() or orig_key
+        return {
+            "title": self.name_input.text().strip(),
+            "artist": self.artist_input.text().strip(),
+            "bpm": bpm_val,
+            "original_key": orig_key,
+            "custom_key": custom_key,
+            "thumbnail": self.thumbnail_path or None,
+        }
+
+
+class SongLibraryCard(QFrame):
+    edit_requested = Signal(int)
+    markers_requested = Signal(int)
+    open_folder_requested = Signal(int)
+    copy_path_requested = Signal(int)
+    copy_youtube_url_requested = Signal(int)
+    reprocess_requested = Signal(int)
+    selection_changed = Signal(int, bool)  # <--- ADICIONADO (para seleção em lote)
+    delete_requested = Signal(int)
+
+    def __init__(self, row: sqlite3.Row, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.song_id = int(row["id"])
+        self.is_selected = False  # <--- ADICIONADO
+        self.setFixedWidth(280)
+        self.setStyleSheet(
+            """
+            QFrame#SongLibraryCard {
+                background-color: #18181b;
+                border: 2px solid #27272a;
+                border-radius: 10px;
+            }
+            QFrame#SongLibraryCard:hover {
+                border: 2px solid #52525b;
+            }
+            QFrame#SongLibraryCard[selected="true"] {
+                border: 2px solid #10b981;
+                background-color: #14231f;
+            }
+            """
+        )
+        self.setObjectName("SongLibraryCard")
+        
+        # <--- ADICIONADO: Checkbox de seleção
+        self.checkbox = QCheckBox()
+        self.checkbox.setFixedSize(24, 24)
+        self.checkbox.setStyleSheet(
+            "QCheckBox { spacing: 0; } QCheckBox::indicator { width: 20px; height: 20px; } "
+            "QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #a1a1aa; border-radius: 4px; } "
+            "QCheckBox::indicator:checked { background: #10b981; border: 2px solid #34d399; border-radius: 4px; }"
+        )
+        self.checkbox.toggled.connect(self._on_checked)
+
+        thumb_label = QLabel()
+        thumb_label.setFixedSize(260, 146)
+        thumb_label.setPixmap(
+            song_thumbnail_pixmap(row["title"], row["thumbnail"], 260, 146)
+        )
+        thumb_label.setStyleSheet("border-radius: 6px;")
+
+        title_label = QLabel(row["title"])
+        title_label.setStyleSheet("font-weight: bold; font-size: 13px; color: #fafafa;")
+        title_label.setWordWrap(True)
+
+        artist_label = QLabel(row["artist"] or "Artista não definido")
+        artist_label.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+
+        bpm_text = f"{int(row['bpm'])}" if row["bpm"] is not None else "—"
+        orig_key = row["original_key"] or "—"
+        custom_key = row["musical_key"] or orig_key
+        meta_label = QLabel(f"BPM: {bpm_text} • Tom: {orig_key} / {custom_key}")
+        meta_label.setStyleSheet("color: #d4d4d8; font-size: 11px;")
+
+        source = (row["source"] if "source" in row.keys() and row["source"] else "youtube").lower()
+        is_created = source == "created" or str(row["file_path"] or "").startswith("created://")
+        badge = QLabel("Criado" if is_created else "YouTube")
+        badge.setStyleSheet(
+            f"background-color: {'#0e7490' if is_created else '#991b1b'}; "
+            "color: #fafafa; font-size: 10px; font-weight: bold; padding: 2px 8px; border-radius: 9px;"
+        )
+
+        menu_button = QPushButton("•••")
+        menu_button.setFixedSize(32, 24)
+        menu_button.setStyleSheet(
+            "QPushButton { background: transparent; color: #d4d4d8; border: none; font-weight: bold; }"
+            "QPushButton:hover { background: #27272a; border-radius: 4px; }"
+        )
+        menu = QMenu(menu_button)
+        menu.addAction("Editar música", lambda: self.edit_requested.emit(self.song_id))
+        menu.addAction("Adicionar marcações", lambda: self.markers_requested.emit(self.song_id))
+        menu.addAction("Ir para pasta do mp3", lambda: self.open_folder_requested.emit(self.song_id))
+        menu.addAction("Copiar path mp3", lambda: self.copy_path_requested.emit(self.song_id))
+        menu.addAction("Copiar URL do YouTube", lambda: self.copy_youtube_url_requested.emit(self.song_id))  # <--- ADICIONADO
+        menu.addAction("Reprocessar metadados", lambda: self.reprocess_requested.emit(self.song_id))  # <--- ADICIONADO
+        menu.addSeparator()
+        menu.addAction("Excluir", lambda: self.delete_requested.emit(self.song_id))
+        menu_button.setMenu(menu)
+
+        footer = QHBoxLayout()
+        footer.addWidget(self.checkbox)  # <--- ADICIONADO
+        footer.addWidget(badge)
+        footer.addStretch()
+        footer.addWidget(menu_button)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+        layout.addWidget(thumb_label)
+        layout.addWidget(title_label)
+        layout.addWidget(artist_label)
+        layout.addWidget(meta_label)
+        layout.addLayout(footer)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self.markers_requested.emit(self.song_id)
+        super().mouseDoubleClickEvent(event)
+
+    def _on_checked(self, checked: bool) -> None:
+        self.is_selected = checked
+        self.setProperty("selected", checked)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.selection_changed.emit(self.song_id, checked)
+
+    def mousePressEvent(self, event) -> None:
+        # Permite clicar no card para selecionar, exceto se clicar em botões
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.pos())
+            if not child or not isinstance(child, (QPushButton, QCheckBox)):
+                self.checkbox.setChecked(not self.checkbox.isChecked())
+        super().mousePressEvent(event)
+
+
 class LibraryPage(QWidget):
     song_selected = Signal(int)
     sync_requested = Signal()
     songs_removed = Signal(list)
+    navigate_to_editor = Signal(int)  # <--- ADICIONADO
 
     def __init__(self, database: Database) -> None:
         super().__init__()
@@ -1207,23 +1671,273 @@ class LibraryPage(QWidget):
         self.status_label.setWordWrap(True)
         self.refresh_button = QPushButton("Atualizar")
         self.refresh_button.clicked.connect(self.reload)
+        self.create_button = QPushButton("+ Criar música")
+        self.create_button.setStyleSheet(
+            "background-color: #10b981; color: #09090b; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
+        )
+        self.create_button.clicked.connect(self.create_song)
+
+        # <--- ADICIONADOS: Botões de seleção em lote
+        self.select_all_button = QPushButton("Marcar todos")
+        self.select_all_button.clicked.connect(self.select_all_cards)
+        
+        self.remove_selected_button = QPushButton("Remover selecionados")
+        self.remove_selected_button.setStyleSheet(
+            "background-color: #dc2626; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
+        )
+        self.remove_selected_button.clicked.connect(self.remove_selected_songs)
+        self.remove_selected_button.setEnabled(False)
+        
+        self.selected_song_ids = set()  # <--- ADICIONADO
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Buscar na biblioteca...")
+        self.search_input.textChanged.connect(self.render_cards)
         self.sync_button = QPushButton("Sincronizar tablet")
         self.sync_button.clicked.connect(self.sync_requested.emit)
         buttons = QHBoxLayout()
+        buttons.addWidget(self.create_button)
         buttons.addWidget(self.import_button)
-        buttons.addWidget(self.redownload_button)
-        buttons.addWidget(self.folder_button)
+        buttons.addWidget(self.select_all_button)      # <--- ADICIONADO
+        buttons.addWidget(self.remove_selected_button) # <--- ADICIONADO
         buttons.addWidget(self.refresh_button)
         buttons.addWidget(self.sync_button)
         buttons.addStretch()
+        buttons.addWidget(self.search_input)
+
+        self.cards_container = QWidget()
+        self.cards_grid = QGridLayout(self.cards_container)
+        self.cards_grid.setSpacing(12)
+        self.cards_grid.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.cards_scroll = QScrollArea()
+        self.cards_scroll.setWidgetResizable(True)
+        self.cards_scroll.setWidget(self.cards_container)
+
         layout = QVBoxLayout(self)
         layout.addLayout(buttons)
         layout.addWidget(self.status_label)
-        layout.addWidget(QLabel("Biblioteca — dê duplo clique para editar marcadores"))
-        layout.addWidget(self.table)
+        layout.addWidget(QLabel("Biblioteca — cards de música (dê duplo clique ou use ••• para ações)"))
+        layout.addWidget(self.cards_scroll)
+        self.render_cards()
+
+    def create_song(self) -> None:
+        dialog = SongFormDialog(self, "Criar música")
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        song_id = self.database.create_song(
+            title=values["title"],
+            artist=values["artist"],
+            bpm=values["bpm"],
+            musical_key=values["original_key"],
+            thumbnail=values["thumbnail"],
+        )
+        self.reload()
+        if dialog.go_to_markers:
+            self.song_selected.emit(song_id)
+
+    def edit_song_card(self, song_id: int) -> None:
+        row = self.database.song(song_id)
+        if not row:
+            return
+        dialog = SongFormDialog(self, "Editar música", initial=row)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        self.database.update_song_details(
+            song_id=song_id,
+            title=values["title"],
+            artist=values["artist"],
+            bpm=values["bpm"],
+            original_key=values["original_key"],
+            custom_key=values["custom_key"],
+            thumbnail=values["thumbnail"],
+        )
+        self.reload()
+        if dialog.go_to_markers:
+            self.song_selected.emit(song_id)
+
+    def open_song_folder_by_id(self, song_id: int) -> None:
+        song = self.database.song(song_id)
+        if not song or str(song["file_path"]).startswith("created://"):
+            QMessageBox.information(self, "Ir para pasta do mp3", "Esta música foi criada manualmente e ainda não possui MP3.")
+            return
+        warning = loops.open_song_folder(song["file_path"])
+        if warning:
+            QMessageBox.warning(self, "Ir para pasta do mp3", warning)
+
+    def copy_song_path_by_id(self, song_id: int) -> None:
+        song = self.database.song(song_id)
+        if not song or str(song["file_path"]).startswith("created://"):
+            QMessageBox.information(self, "Copiar path mp3", "Esta música não possui arquivo MP3 vinculado.")
+            return
+        QGuiApplication.clipboard().setText(str(song["file_path"]))
+        self.status_label.setText(f"Caminho copiado: {song['file_path']}")
+
+    def copy_youtube_url_by_id(self, song_id: int) -> None:
+        print(f"[DEBUG] Tentando copiar URL para song_id: {song_id}")
+        song = self.database.song(song_id)
+        if not song:
+            QMessageBox.information(self, "Copiar URL", "Música não encontrada.")
+            return
+        
+        # Acesso seguro via colchetes, com fallback para string vazia se a coluna não existir
+        url = song["youtube_url"] if "youtube_url" in song.keys() and song["youtube_url"] else ""
+        
+        if not url:
+            print("[DEBUG] Erro: Campo youtube_url está vazio ou inexistente.")
+            QMessageBox.information(
+                self, 
+                "Copiar URL", 
+                "Esta música não possui URL do YouTube salva.\n\nDica: Baixe-a pela aba 'Buscar e baixar' para vincular a URL automaticamente."
+            )
+            return
+        
+        QGuiApplication.clipboard().setText(str(url))
+        self.status_label.setText(f"URL do YouTube copiada: {url}")
+        print(f"[DEBUG] Sucesso! URL copiada: {url}")
+        QMessageBox.information(self, "Sucesso", f"URL copiada para a área de transferência:\n\n{url}")
+
+    def delete_song_by_id(self, song_id: int) -> None:
+        song = self.database.song(song_id)
+        if not song:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Excluir música",
+            f"Deseja excluir '{song['title']}' da biblioteca?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.database.delete_songs([song_id])
+            self.songs_removed.emit([song_id])
+            self.reload()
+
+    def reprocess_song(self, song_id: int) -> None:
+        song = self.database.song(song_id)
+        if not song:
+            return
+        
+        video_id = (song["youtube_id"] or "").strip()
+        if not video_id:
+            QMessageBox.warning(
+                self,
+                "Reprocessar",
+                "Esta música não possui um ID do YouTube vinculado. "
+                "O reprocessamento só está disponível para músicas vinculadas ao YouTube.",
+            )
+            return
+        
+        answer = QMessageBox.question(
+            self,
+            "Reprocessar música",
+            f"Deseja reprocessar os metadados (capa, nome, artista, BPM, tom, cifras) de:\n'{song['title']}'?\n\n"
+            "As seções (marcações) existentes serão mantidas.\n\n"
+            "Deseja também baixar o arquivo MP3 novamente?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.No,
+        )
+        
+        if answer == QMessageBox.StandardButton.Cancel:
+            return
+            
+        download_mp3 = (answer == QMessageBox.StandardButton.Yes)
+        
+        self.status_label.setText(f"Reprocessando: {song['title']}...")
+        
+        self.reprocess_thread = QThread(self)
+        self.reprocess_worker = DownloadWorker(
+            [
+                {
+                    "video_id": video_id,
+                    "title": song["title"],
+                    "channel": song["artist"] or "",
+                    "duration": (song["duration_ms"] or 0) / 1000,
+                    "thumbnail": song["thumbnail"] or "",
+                }
+            ],
+            download_mp3=download_mp3
+        )
+        self.reprocess_worker.moveToThread(self.reprocess_thread)
+        self.reprocess_thread.started.connect(self.reprocess_worker.run)
+        self.reprocess_worker.progress.connect(
+            lambda status: self.status_label.setText(f"Reprocessando: {status.get('status', 'processando')}...")
+        )
+        self.reprocess_worker.failed.connect(self.reprocess_failed)
+        self.reprocess_worker.finished.connect(self.reprocess_finished)
+        self.reprocess_worker.finished.connect(self.reprocess_thread.quit)
+        self.reprocess_worker.failed.connect(self.reprocess_thread.quit)
+        self.reprocess_thread.finished.connect(self.reprocess_thread.deleteLater)
+        self.reprocess_thread.start()
+
+    def reprocess_failed(self, message: str) -> None:
+        self.status_label.setText(f"Falha ao reprocessar: {message}")
+        QMessageBox.warning(self, "Reprocessar", f"Falha ao reprocessar: {message}")
+
+    def reprocess_finished(self, result: dict[str, Any]) -> None:
+        items = result.get("items") or []
+        if not items:
+            self.status_label.setText("Reprocessamento concluído sem alterações.")
+            return
+            
+        item = items[0]
+        # create_youtube_song atualiza título, artista, URL, thumbnail e caminho do áudio, 
+        # mas PRESERVA as seções existentes no banco de dados.
+        song_id = self.database.create_youtube_song(item, item.get("audio_path"))
+        
+        chordify = item.get("chordify")
+        if chordify is not None:
+            self.database.update_chordify_metadata(song_id, chordify.get("bpm"), chordify.get("musical_key") or "")
+            if chordify.get("chords"):
+                self.database.replace_chords(song_id, chordify["chords"])
+                
+        self.database.scan_downloads()
+        self.reload()
+        
+        msg = "Metadados atualizados com sucesso. As seções foram mantidas."
+        if result.get("download_mp3"):
+            if item.get("audio_path"):
+                msg += " MP3 baixado e vinculado."
+            else:
+                msg += " Falha ao baixar o MP3, mas os metadados foram atualizados."
+                
+        self.status_label.setText(msg)
+        QMessageBox.information(self, "Reprocessar", msg)
+
+    def render_cards(self) -> None:
+        while self.cards_grid.count():
+            item = self.cards_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        # Limpa seleções ao filtrar/buscar
+        self.selected_song_ids.clear()
+        self.remove_selected_button.setEnabled(False)
+
+        query = self.search_input.text().strip().casefold()
+        rows = [
+            row
+            for row in self.model.rows
+            if not query
+            or query in (row["title"] or "").casefold()
+            or query in (row["artist"] or "").casefold()
+        ]
+        columns = 3
+        for idx, row in enumerate(rows):
+            card = SongLibraryCard(row, self.cards_container)
+            card.edit_requested.connect(self.edit_song_card)
+            card.markers_requested.connect(lambda sid: self.navigate_to_editor.emit(sid))
+            card.open_folder_requested.connect(self.open_song_folder_by_id)
+            card.copy_path_requested.connect(self.copy_song_path_by_id)
+            card.copy_youtube_url_requested.connect(self.copy_youtube_url_by_id)
+            card.reprocess_requested.connect(self.reprocess_song)  # <--- ADICIONADO
+            card.delete_requested.connect(self.delete_song_by_id)
+            card.selection_changed.connect(self._on_card_selection_changed)  # <--- ADICIONADO
+            self.cards_grid.addWidget(card, idx // columns, idx % columns)
 
     def reload(self) -> None:
         self.model.reload()
+        self.render_cards()
         self.update_remove_button()
 
     def selected_song_ids(self) -> list[int]:
@@ -1244,6 +1958,93 @@ class LibraryPage(QWidget):
             "library_column_widths",
             [self.table.columnWidth(column) for column in range(self.model.columnCount())],
         )
+
+    def _on_card_selection_changed(self, song_id: int, is_selected: bool) -> None:
+        if is_selected:
+            self.selected_song_ids.add(song_id)
+        else:
+            self.selected_song_ids.discard(song_id)
+        self.remove_selected_button.setEnabled(len(self.selected_song_ids) > 0)
+
+    def select_all_cards(self) -> None:
+        # Verifica se todos os cards visíveis já estão selecionados
+        all_selected = True
+        for i in range(self.cards_grid.count()):
+            widget = self.cards_grid.itemAt(i).widget()
+            if isinstance(widget, SongLibraryCard):
+                if not widget.checkbox.isChecked():
+                    all_selected = False
+                    break
+
+        # Inverte a seleção
+        for i in range(self.cards_grid.count()):
+            widget = self.cards_grid.itemAt(i).widget()
+            if isinstance(widget, SongLibraryCard):
+                widget.checkbox.setChecked(not all_selected)
+
+    def remove_selected_songs(self) -> None:
+        if not self.selected_song_ids:
+            return
+
+        count = len(self.selected_song_ids)
+        answer = QMessageBox.question(
+            self,
+            "Remover músicas",
+            f"Tem certeza que deseja remover {count} música(s) selecionada(s)?\n\n"
+            "⚠️ Isso apagará os arquivos MP3 do computador e removerá os dados do banco de dados.\n"
+            "Esta ação não pode ser desfeita.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        ids_to_delete = list(self.selected_song_ids)
+        deleted_count = 0
+        failed_files = []
+
+        for song_id in ids_to_delete:
+            song = self.database.song(song_id)
+            if not song:
+                continue
+
+            file_path = str(song["file_path"] or "")
+            
+            # 1. Deleta o arquivo do disco (se não for um link virtual)
+            if file_path and not file_path.startswith(("youtube://", "created://")):
+                try:
+                    path = Path(file_path)
+                    if path.exists():
+                        path.unlink()
+                except PermissionError:
+                    failed_files.append(f"{song['title']}: Arquivo em uso ou sem permissão.")
+                except Exception as e:
+                    failed_files.append(f"{song['9title']}: {e}")
+
+            # 2. Deleta do banco de dados (o cascade do SQLite remove seções e eventos associados)
+            try:
+                self.database.delete_songs([song_id])
+                deleted_count += 1
+            except Exception as e:
+                failed_files.append(f"{song['title']} (Banco): {e}")
+
+        # Limpa o estado
+        self.selected_song_ids.clear()
+        self.remove_selected_button.setEnabled(False)
+        self.songs_removed.emit(ids_to_delete)
+        self.reload()
+
+        # Feedback ao usuário
+        if failed_files:
+            QMessageBox.warning(
+                self,
+                "Remoção parcial",
+                f"{deleted_count} música(s) removida(s) do banco.\n\n"
+                "Erros ao apagar alguns arquivos do disco:\n" + "\n".join(failed_files[:5])
+            )
+        else:
+            QMessageBox.information(self, "Sucesso", f"{deleted_count} música(s) removida(s) com sucesso (banco e disco).")
 
     def open_folder(self) -> None:
         selected = self.selected_song_ids()
@@ -1493,7 +2294,11 @@ class SongEditorPage(QWidget):
         self.back_button = QPushButton("-5s")
         self.forward_button = QPushButton("+5s")
         self.add_marker_button = QPushButton("Adicionar seção no cursor")
-        self.suggest_markers_button = QPushButton("Sugerir seções automaticamente")
+        self.prompt_ai_button = QPushButton("✨ Prompt de Seções (IA)")
+        self.prompt_ai_button.setStyleSheet(
+            "background-color: #6366f1; color: #ffffff; font-weight: bold; padding: 8px 12px; border-radius: 6px;"
+        )
+        self.prompt_ai_button.clicked.connect(self.show_ai_prompt_modal)
         self.chordify_button = QPushButton("Buscar BPM, tom e cifras")
         self.chordify_login_button = QPushButton("Abrir login do Chordify")
         self.bpm_input = QLineEdit()
@@ -1506,14 +2311,9 @@ class SongEditorPage(QWidget):
         self.original_key_input.setPlaceholderText("Original")
         self.original_key_input.setMaximumWidth(150)
         self.save_metadata_button = QPushButton("Salvar BPM e tom")
-        self.stage_notes_input = QLineEdit()
-        self.stage_notes_input.setPlaceholderText("Nota de palco: entrada, dinâmica, solo...")
-        self.save_notes_button = QPushButton("Salvar nota")
-        self.export_markers_button = QPushButton("Exportar marcadores")
-        self.import_markers_button = QPushButton("Importar Marcadores (JSON)")
-        self.metadata_label = QLabel("BPM: — | Tom: — | Cifras: —")
-        self.chords = QTableWidget(0, 4)
-        self.chords.setHorizontalHeaderLabels(["Acorde", "Início", "Fim", "Tempo"])
+        self.export_markers_button = QPushButton("📤 Exportar marcadores")
+        self.import_markers_button = QPushButton("📥 Importar marcadores (JSON)")
+        self.metadata_label = QLabel("BPM: — | Tom: —")
         self.position = QSlider(Qt.Orientation.Horizontal)
         self.markers = QTableWidget(0, 3)
         self.markers.setHorizontalHeaderLabels(["Seção", "Início", "Ação"])
@@ -1535,12 +2335,10 @@ class SongEditorPage(QWidget):
         self.marker_shortcut.activated.connect(self.add_marker)
         self.waveform.position_clicked.connect(self.player.setPosition)
         self.add_marker_button.clicked.connect(self.add_marker)
-        self.suggest_markers_button.clicked.connect(self.suggest_markers)
         self.waveform.marker_moved.connect(self.move_marker)
         self.chordify_button.clicked.connect(self.fetch_chordify_metadata)
         self.chordify_login_button.clicked.connect(self.open_chordify_login_window)
         self.save_metadata_button.clicked.connect(self.save_song_metadata)
-        self.save_notes_button.clicked.connect(self.save_stage_notes)
         self.export_markers_button.clicked.connect(self.export_markers)
         self.import_markers_button.clicked.connect(self.import_markers)
         layout = QVBoxLayout(self)
@@ -1548,7 +2346,7 @@ class SongEditorPage(QWidget):
         layout.addWidget(self.waveform)
         layout.addLayout(controls)
         layout.addWidget(self.add_marker_button)
-        layout.addWidget(self.suggest_markers_button)
+        layout.addWidget(self.prompt_ai_button)
         chordify_controls = QHBoxLayout()
         chordify_controls.addWidget(self.chordify_button)
         chordify_controls.addWidget(self.chordify_login_button)
@@ -1562,15 +2360,10 @@ class SongEditorPage(QWidget):
         metadata_controls.addWidget(QLabel("Tom original:"))
         metadata_controls.addWidget(self.original_key_input)
         metadata_controls.addWidget(self.save_metadata_button)
+        metadata_controls.addWidget(self.export_markers_button)
+        metadata_controls.addWidget(self.import_markers_button)
         metadata_controls.addStretch()
         layout.addLayout(metadata_controls)
-        notes_controls = QHBoxLayout()
-        notes_controls.addWidget(QLabel("Nota de palco:"))
-        notes_controls.addWidget(self.stage_notes_input, 1)
-        notes_controls.addWidget(self.save_notes_button)
-        notes_controls.addWidget(self.export_markers_button)
-        notes_controls.addWidget(self.import_markers_button)
-        layout.addLayout(notes_controls)
         self.loop_player = QMediaPlayer(self)
         self.loop_output = QAudioOutput(self)
         self.loop_player.setAudioOutput(self.loop_output)
@@ -1597,8 +2390,6 @@ class SongEditorPage(QWidget):
         layout.addLayout(loop_controls)
         layout.addWidget(self.metadata_label)
         layout.addWidget(self.markers)
-        layout.addWidget(QLabel("Cifras sincronizadas"))
-        layout.addWidget(self.chords)
 
     def load_song(self, song_id: int) -> None:
         song = self.database.song(song_id)
@@ -1606,34 +2397,38 @@ class SongEditorPage(QWidget):
             return
         self.song_id = song_id
         self.refresh_loops()
-        self.song_label.setText(f"{song['title']} — {song['file_path']}")
-        self.player.setSource(QUrl.fromLocalFile(song["file_path"]))
+        has_audio = not str(song["file_path"]).startswith(("youtube://", "created://")) and Path(song["file_path"]).is_file()
+        self.song_label.setText(
+            f"{song['title']} — {song['file_path']}" if has_audio
+            else f"{song['title']} — sem MP3 local (baixe o áudio para usar o player e marcar por reprodução)"
+        )
+        self.player.setSource(QUrl.fromLocalFile(song["file_path"]) if has_audio else QUrl())
         sections = self.database.sections(song_id)
         self.metadata_label.setText(
-            f"BPM: {song['bpm'] or '—'} | Tom customizado: {song['musical_key'] or '—'} | "
-            f"Original: {song['original_key'] or '—'} | "
-            f"Cifras: {self.database.connection.execute('SELECT COUNT(*) FROM song_chords WHERE song_id = ?', (song_id,)).fetchone()[0]}"
+            f"BPM: {song['bpm'] or '—'} | Tom: {song['musical_key'] or '—'} | "
+            f"Original: {song['original_key'] or '—'}"
         )
         self.bpm_input.setText(str(song["bpm"] or ""))
         self.key_input.setText(song["musical_key"] or "")
         self.original_key_input.setText(song["original_key"] or "")
-        self.stage_notes_input.setText(song["stage_notes"] or "")
-        chord_rows = self.database.connection.execute(
-            "SELECT note_fmt, start_seconds, end_seconds, tempo FROM song_chords WHERE song_id = ? ORDER BY start_seconds",
-            (song_id,),
-        ).fetchall()
-        self.chords.setRowCount(0)
-        for chord in chord_rows:
-            row_index = self.chords.rowCount()
-            self.chords.insertRow(row_index)
-            values = (
-                chord["note_fmt"],
-                f"{chord['start_seconds']:.2f}s",
-                f"{chord['end_seconds']:.2f}s",
-                str(chord["tempo"] or "—"),
-            )
-            for column, value in enumerate(values):
-                self.chords.setItem(row_index, column, QTableWidgetItem(value))
+        # (bloco removido — notas de palco e cifras não são mais exibidas aqui)
+        # self.stage_notes_input.setText(song["stage_notes"] or "")
+        # chord_rows = self.database.connection.execute(
+        #     "SELECT note_fmt, start_seconds, end_seconds, tempo FROM song_chords WHERE song_id = ? ORDER BY start_seconds",
+        #     (song_id,),
+        # ).fetchall()
+        # self.chords.setRowCount(0)
+        # for chord in chord_rows:
+        #     row_index = self.chords.rowCount()
+        #     self.chords.insertRow(row_index)
+        #     values = (
+        #         chord["note_fmt"],
+        #         f"{chord['start_seconds']:.2f}s",
+        #         f"{chord['end_seconds']:.2f}s",
+        #         str(chord["tempo"] or "—"),
+        #     )
+        #     for column, value in enumerate(values):
+        #         self.chords.setItem(row_index, column, QTableWidgetItem(value))
         self.waveform.set_track(max(song["duration_ms"], self.player.duration(), 1), [(row["name"], row["start_ms"]) for row in sections])
         self.refresh_sections()
 
@@ -1647,9 +2442,7 @@ class SongEditorPage(QWidget):
         self.bpm_input.clear()
         self.key_input.clear()
         self.original_key_input.clear()
-        self.stage_notes_input.clear()
         self.markers.setRowCount(0)
-        self.chords.setRowCount(0)
         self.section_ids = []
         self.waveform.set_track(1, [])
 
@@ -1894,43 +2687,73 @@ class SongEditorPage(QWidget):
         self.database.move_section(self.section_ids[marker_index], position_ms)
         self.refresh_sections()
 
-    def suggest_markers(self) -> None:
+    def show_ai_prompt_modal(self) -> None:
+        print("[DEBUG] Botão Prompt de IA clicado!")
         if self.song_id is None:
             QMessageBox.information(self, "Música", "Selecione uma música primeiro.")
             return
+            
         song = self.database.song(self.song_id)
-        duration_ms = max(song["duration_ms"], self.player.duration(), 1)
-        if duration_ms <= 1:
-            QMessageBox.warning(self, "Duração indisponível", "Aguarde a faixa carregar antes de sugerir seções.")
+        if not song:
             return
-        existing = self.database.sections(self.song_id)
-        if existing:
-            answer = QMessageBox.question(
-                self,
-                "Substituir marcadores?",
-                "Já existem marcadores. Deseja substituí-los pelas sugestões?",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        chord_times = [
-            int(row["start_seconds"] * 1000)
-            for row in self.database.connection.execute(
-                "SELECT start_seconds FROM song_chords WHERE song_id = ? ORDER BY start_seconds",
-                (self.song_id,),
-            ).fetchall()
-        ]
-        # Usa pontos de mudança de acordes quando há dados do Chordify; caso contrário,
-        # propõe uma estrutura inicial proporcional à duração da faixa.
-        if len(chord_times) >= 5:
-            positions = [0] + [point for point in chord_times if 5000 < point < duration_ms - 5000][:: max(1, len(chord_times) // 5)]
-            names = ["Intro", "Verso", "Pré-refrão", "Refrão", "Ponte", "Final"]
-        else:
-            ratios = [0.0, 0.12, 0.32, 0.52, 0.72, 0.88]
-            positions = [int(duration_ms * ratio) for ratio in ratios]
-            names = ["Intro", "Verso", "Pré-refrão", "Refrão", "Ponte", "Final"]
-        self.database.replace_sections(self.song_id, list(zip(names[: len(positions)], positions)))
-        self.load_song(self.song_id)
-        QMessageBox.information(self, "Sugestões criadas", "As seções foram sugeridas. Arraste as linhas na timeline para corrigir os tempos.")
+        
+        # Acesso seguro via colchetes
+        youtube_url = song["youtube_url"] if "youtube_url" in song.keys() and song["youtube_url"] else "URL não encontrada"
+        title = song["title"] if "title" in song.keys() and song["title"] else "Título desconhecido"
+        
+        prompt_text = (
+            "Faça um json com as seções da musica no padrao:\n\n"
+            "{\n"
+            '  "sections": [\n'
+            '    { "name": "Intro", "start_time": "00:00" },\n'
+            '    { "name": "Verso 1", "start_time": "00:18" },\n'
+            '    { "name": "Refrão", "start_time": "00:42" },\n'
+            '    { "name": "Ponte", "start_time": "01:25" }\n'
+            "  ]\n"
+            "}\n\n"
+            f"para a musica: {youtube_url} ({title})\n\n"
+            "Onde colocar Climax, Quebra, Encerramento, sempre colocar um pedaço da musica "
+            "(ex: \"vivemos por fé\", \"estamos de pé\") algo desse tipo, para indicar o que sera cantado. "
+            "Hoje meu sistema reconhece como marcação tudo porem so pinta colorido Intro, Verso, Refrão, "
+            "Pré-refrão, ponte, solo, fim."
+        )
+        
+        # Modal leve, idêntico ao estilo do MarkerDialog
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Prompt para IA de Seções")
+        dialog.setMinimumWidth(450)
+        
+        layout = QFormLayout(dialog)
+        
+        info_label = QLabel("Copie o texto abaixo e cole no ChatGPT, Gemini ou Qwen:")
+        info_label.setWordWrap(True)
+        info_label.setStyleSheet("color: #a1a1aa; margin-bottom: 8px;")
+        layout.addRow(info_label)
+        
+        text_edit = QPlainTextEdit(prompt_text)
+        text_edit.setReadOnly(True)
+        text_edit.setFixedHeight(250)
+        layout.addRow("Prompt:", text_edit)
+        
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Copiar e Fechar")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setStyleSheet(
+            "background-color: #10b981; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
+        )
+        
+        def copy_and_close():
+            QGuiApplication.clipboard().setText(prompt_text)
+            print("[DEBUG] Prompt copiado com sucesso!")
+            dialog.accept()
+            
+        buttons.accepted.connect(copy_and_close)
+        layout.addRow(buttons)
+        
+        dialog.exec()
+
+    def _copy_prompt_to_clipboard(self, text: str, dialog: QDialog) -> None:
+        QGuiApplication.clipboard().setText(text)
+        QMessageBox.information(dialog, "Copiado", "Prompt copiado para a área de transferência!")
 
     def open_chordify_login_window(self) -> None:
         try:
@@ -1997,10 +2820,10 @@ class SongEditorPage(QWidget):
         self.load_song(self.song_id)
         self.metadata_saved.emit(self.song_id)
 
-    def save_stage_notes(self) -> None:
-        if self.song_id is not None:
-            self.database.update_stage_notes(self.song_id, self.stage_notes_input.text().strip())
-            self.load_song(self.song_id)
+    # def save_stage_notes(self) -> None:
+    #     if self.song_id is not None:
+    #         self.database.update_stage_notes(self.song_id, self.stage_notes_input.text().strip())
+    #         self.load_song(self.song_id)
 
     def add_marker_row(self, row: sqlite3.Row) -> None:
         index = self.markers.rowCount()
@@ -2013,171 +2836,658 @@ class SongEditorPage(QWidget):
         self.markers.setCellWidget(index, 2, button)
 
 
+class SetlistCard(QFrame):
+    """Card de setlist na coluna esquerda."""
+    selected = Signal(int)
+    rename_requested = Signal(int)
+    delete_requested = Signal(int)
+
+    def __init__(self, row: sqlite3.Row, is_synced: bool, is_selected: bool, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setlist_id = int(row["id"])
+        self.setFixedHeight(90)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        border = "#00BFA5" if is_selected else "#27272a"
+        bg = "#1e293b" if is_selected else "#141519"
+        
+        # CSS com QLabel sem borda para evitar o problema de bordas verdes
+        self.setStyleSheet(
+            f"QFrame {{ background: {bg}; border: 2px solid {border}; border-radius: 10px; }}"
+            "QLabel { border: none; background: transparent; }"
+            "QPushButton { border: none; background: transparent; }"
+        )
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(12, 10, 10, 10)
+        layout.setSpacing(8)
+
+        # Info (nome + meta)
+        info_layout = QVBoxLayout()
+        info_layout.setSpacing(4)
+
+        name_label = QLabel(row["name"])
+        name_label.setStyleSheet("color: #f8fafc; font-size: 14px; font-weight: 600; border: none; background: transparent;")
+        info_layout.addWidget(name_label)
+
+        meta = QLabel(row.get("meta", "0 músicas • 0:00"))
+        meta.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
+        info_layout.addWidget(meta)
+
+        layout.addLayout(info_layout, 1)
+
+        # Indicador de sincronização
+        if is_synced:
+            sync_icon = QLabel("📱")
+            sync_icon.setToolTip("Sincronizada com o tablet")
+            sync_icon.setStyleSheet("font-size: 14px; border: none; background: transparent;")
+            layout.addWidget(sync_icon)
+
+        # Botões compactos (sempre visíveis)
+        btn_layout = QVBoxLayout()
+        btn_layout.setSpacing(6)
+        btn_layout.setContentsMargins(0, 0, 0, 0)
+
+        rename_btn = QPushButton("✏️")
+        rename_btn.setFixedSize(28, 28)
+        rename_btn.setToolTip("Renomear setlist")
+        rename_btn.setStyleSheet(
+            "QPushButton { background: #334155; color: #f8fafc; border: none; border-radius: 6px; font-size: 14px; }"
+            "QPushButton:hover { background: #00BFA5; color: #0f172a; }"
+        )
+        rename_btn.clicked.connect(lambda: self.rename_requested.emit(self.setlist_id))
+        btn_layout.addWidget(rename_btn)
+
+        delete_btn = QPushButton("🗑️")
+        delete_btn.setFixedSize(28, 28)
+        delete_btn.setToolTip("Excluir setlist")
+        delete_btn.setStyleSheet(
+            "QPushButton { background: #334155; color: #f8fafc; border: none; border-radius: 6px; font-size: 14px; }"
+            "QPushButton:hover { background: #ef4444; color: white; }"
+        )
+        delete_btn.clicked.connect(lambda: self.delete_requested.emit(self.setlist_id))
+        btn_layout.addWidget(delete_btn)
+
+        layout.addLayout(btn_layout)
+
+    def mousePressEvent(self, event) -> None:
+        # Só seleciona se não clicou nos botões
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.pos())
+            if not isinstance(child, QPushButton):
+                self.selected.emit(self.setlist_id)
+        super().mousePressEvent(event)
+        
+class LibrarySongCard(QFrame):
+    """Card de música na coluna central (biblioteca)."""
+    add_to_setlist = Signal(int)
+    song_selected = Signal(int)
+
+    def __init__(self, row: sqlite3.Row, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.song_id = int(row["id"])
+        self.setFixedHeight(88)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QFrame { background: #1e293b; border: 1px solid #27272a; border-radius: 10px; }"
+            "QFrame:hover { border: 1px solid #3f3f46; }"
+            "QLabel { border: none; background: transparent; }"  # <--- ADICIONADO
+        )
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(10)
+
+        # Thumbnail
+        thumb = QLabel()
+        thumb.setFixedSize(72, 72)
+        thumb.setScaledContents(True)
+        thumb.setStyleSheet("border-radius: 6px;")
+        thumb.setPixmap(song_thumbnail_pixmap(row["title"], row.get("thumbnail"), 72, 72))
+        layout.addWidget(thumb)
+
+        # Info
+        info = QVBoxLayout()
+        info.setSpacing(3)
+
+        title = QLabel(row["title"])
+        title.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: 600;")
+        title.setWordWrap(True)
+        info.addWidget(title)
+
+        artist = QLabel(row.get("artist") or "—")
+        artist.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        info.addWidget(artist)
+
+        bpm = row.get("bpm") or "—"
+        key = row.get("musical_key") or row.get("original_key") or "—"
+        duration = format_time(int(row.get("duration_ms") or 0))
+        meta = QLabel(f"{bpm} BPM • Tom: {key} • {duration}")
+        meta.setStyleSheet("color: #64748b; font-size: 10px;")
+        info.addWidget(meta)
+
+        layout.addLayout(info, 1)
+
+        # Botão +
+        add_btn = QPushButton("+")
+        add_btn.setFixedSize(32, 32)
+        add_btn.setStyleSheet(
+            "QPushButton { background: #00BFA5; color: #0f172a; border: none; "
+            "border-radius: 16px; font-size: 18px; font-weight: bold; }"
+            "QPushButton:hover { background: #14d4b8; }"
+        )
+        add_btn.setToolTip("Adicionar à setlist ativa")
+        add_btn.clicked.connect(lambda: self.add_to_setlist.emit(self.song_id))
+        layout.addWidget(add_btn)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        self.song_selected.emit(self.song_id)
+        super().mouseDoubleClickEvent(event)
+
+
+class SetlistSongCard(QFrame):
+    """Card de música na coluna direita (ordem do repertório)."""
+    move_up = Signal(int)
+    move_down = Signal(int)
+    remove = Signal(int)
+
+    def __init__(self, row: sqlite3.Row, position: int, key_transition: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.song_id = int(row["id"])
+        self.setFixedHeight(96)
+        self.setStyleSheet(
+            "QFrame { background: #1e293b; border: 1px solid #27272a; border-radius: 10px; }"
+            "QLabel { border: none; background: transparent; }"  # <--- ADICIONADO
+        )
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(10)
+
+        # Número + alça drag
+        number_layout = QVBoxLayout()
+        number_layout.setSpacing(4)
+
+        number = QLabel(str(position))
+        number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        number.setStyleSheet(
+            "QLabel { background: #00BFA5; color: #0f172a; font-size: 14px; font-weight: bold; "
+            "border-radius: 12px; padding: 4px; }"
+        )
+        number.setFixedSize(28, 28)
+        number_layout.addWidget(number)
+
+        drag_handle = QLabel("⋮⋮")
+        drag_handle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        drag_handle.setStyleSheet("color: #64748b; font-size: 14px;")
+        drag_handle.setCursor(Qt.CursorShape.OpenHandCursor)
+        number_layout.addWidget(drag_handle)
+
+        layout.addLayout(number_layout)
+
+        # Thumbnail
+        thumb = QLabel()
+        thumb.setFixedSize(72, 72)
+        thumb.setScaledContents(True)
+        thumb.setStyleSheet("border-radius: 6px;")
+        thumb.setPixmap(song_thumbnail_pixmap(row["title"], row.get("thumbnail"), 72, 72))
+        layout.addWidget(thumb)
+
+        # Info
+        info = QVBoxLayout()
+        info.setSpacing(3)
+
+        title = QLabel(row["title"])
+        title.setStyleSheet("color: #f8fafc; font-size: 13px; font-weight: 600;")
+        title.setWordWrap(True)
+        info.addWidget(title)
+
+        artist = QLabel(row.get("artist") or "—")
+        artist.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        info.addWidget(artist)
+
+        bpm = row.get("bpm") or "—"
+        key = row.get("musical_key") or row.get("original_key") or "—"
+        duration = format_time(int(row.get("duration_ms") or 0))
+        meta = QLabel(f"{bpm} BPM • Tom: {key} • {duration}")
+        meta.setStyleSheet("color: #64748b; font-size: 10px;")
+        info.addWidget(meta)
+
+        layout.addLayout(info, 1)
+
+        # Transição de tom
+        if key_transition:
+            transition = QLabel(key_transition)
+            transition.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            transition.setStyleSheet(
+                "QLabel { background: #334155; color: #fbbf24; font-size: 10px; font-weight: bold; "
+                "border-radius: 6px; padding: 4px 6px; }"
+            )
+            layout.addWidget(transition)
+
+        # Botões compactos
+        btn_layout = QVBoxLayout()
+        btn_layout.setSpacing(4)
+
+        for label, signal, tooltip in [
+            ("▲", self.move_up, "Subir"),
+            ("▼", self.move_down, "Descer"),
+            ("✕", self.remove, "Remover"),
+        ]:
+            btn = QPushButton(label)
+            btn.setFixedSize(26, 24)
+            color = "#ef4444" if label == "✕" else "#94a3b8"
+            hover = "#ef4444" if label == "✕" else "#00BFA5"
+            btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {color}; border: none; font-size: 12px; }}"
+                f"QPushButton:hover {{ color: {hover}; }}"
+            )
+            btn.setToolTip(tooltip)
+            btn.clicked.connect(lambda checked, s=signal: s.emit(self.song_id))
+            btn_layout.addWidget(btn)
+
+        layout.addLayout(btn_layout)
+
 class SetlistPage(QWidget):
     setlist_changed = Signal()
+    open_live_requested = Signal()
 
     def __init__(self, database: Database) -> None:
         super().__init__()
         self.database = database
-        self.setlists = QListWidget()
-        self.songs = QListWidget()
-        self.selected_songs = QListWidget()
-        self.new_button = QPushButton("Novo setlist")
-        self.rename_button = QPushButton("Renomear")
-        self.delete_button = QPushButton("Excluir setlist")
-        self.add_button = QPushButton("Adicionar música →")
-        self.remove_button = QPushButton("← Remover")
-        self.up_button = QPushButton("↑ Subir")
-        self.down_button = QPushButton("↓ Descer")
-        self.history_button = QPushButton("Histórico de execuções")
-        self.new_button.clicked.connect(self.create_setlist)
-        self.rename_button.clicked.connect(self.rename_setlist)
-        self.delete_button.clicked.connect(self.delete_setlist)
-        self.add_button.clicked.connect(self.add_song)
-        self.remove_button.clicked.connect(self.remove_song)
-        self.up_button.clicked.connect(lambda: self.move_song(-1))
-        self.down_button.clicked.connect(lambda: self.move_song(1))
-        self.history_button.clicked.connect(self.show_history)
-        self.setlists.currentItemChanged.connect(self.refresh_selected)
+        self.current_setlist_id: int | None = None
+        self.search_query = ""
+        self.active_filter = "Todas"
+
+        # ===== Coluna Esquerda — Setlists =====
+        self.setlist_header = QHBoxLayout()
+        self.setlist_header.addWidget(QLabel("<b>Setlists</b>"))
+        self.setlist_header.addStretch()
+        self.new_setlist_btn = QPushButton("+ Novo")
+        self.new_setlist_btn.setStyleSheet(
+            "QPushButton { background: #00BFA5; color: #0f172a; border: none; "
+            "border-radius: 6px; padding: 6px 12px; font-weight: bold; }"
+            "QPushButton:hover { background: #14d4b8; }"
+        )
+        self.new_setlist_btn.clicked.connect(self.create_setlist)
+        self.setlist_header.addWidget(self.new_setlist_btn)
+
+        self.setlist_scroll_area = QScrollArea()
+        self.setlist_scroll_area.setWidgetResizable(True)
+        self.setlist_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setlist_container = QWidget()
+        self.setlist_layout = QVBoxLayout(self.setlist_container)
+        self.setlist_layout.setSpacing(8)
+        self.setlist_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.setlist_scroll_area.setWidget(self.setlist_container)
+
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.addLayout(self.setlist_header)
+        left_layout.addWidget(self.setlist_scroll_area, 1)
+
+        # ===== Coluna Central — Biblioteca =====
+        lib_header = QLabel("<b>Biblioteca</b>")
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Buscar música, artista ou tom...")
+        self.search_input.setStyleSheet(
+            "QLineEdit { background: #1e293b; border: 1px solid #334155; border-radius: 6px; "
+            "padding: 6px 10px; color: #f8fafc; }"
+        )
+        self.search_input.textChanged.connect(self._on_search_changed)
+
+        self.filter_bar = QHBoxLayout()
+        self.filter_bar.setSpacing(6)
+        for label in ("Todas", "Com Loop", "Por Tom", "Recentes"):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setChecked(label == "Todas")
+            btn.setStyleSheet(self._filter_style(label == "Todas"))
+            btn.clicked.connect(lambda checked, l=label: self._on_filter_clicked(l))
+            self.filter_bar.addWidget(btn)
+        self.filter_bar.addStretch()
+
+        self.library_scroll_area = QScrollArea()
+        self.library_scroll_area.setWidgetResizable(True)
+        self.library_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.library_container = QWidget()
+        self.library_layout = QVBoxLayout(self.library_container)
+        self.library_layout.setSpacing(8)
+        self.library_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.library_scroll_area.setWidget(self.library_container)
+
+        center_panel = QWidget()
+        center_layout = QVBoxLayout(center_panel)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.addWidget(lib_header)
+        center_layout.addWidget(self.search_input)
+        center_layout.addLayout(self.filter_bar)
+        center_layout.addWidget(self.library_scroll_area, 1)
+
+        # ===== Coluna Direita — Ordem do Repertório =====
+        self.order_header = QLabel("<b>Ordem do Repertório</b>")
+        self.order_summary = QLabel("—")
+        self.order_summary.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.open_live_btn = QPushButton("▶ Abrir no Ao Vivo")
+        self.open_live_btn.setStyleSheet(
+            "QPushButton { background: #00BFA5; color: #0f172a; border: none; "
+            "border-radius: 6px; padding: 8px 14px; font-weight: bold; }"
+            "QPushButton:hover { background: #14d4b8; }"
+            "QPushButton:disabled { background: #334155; color: #64748b; }"
+        )
+        self.open_live_btn.setEnabled(False)
+        self.open_live_btn.clicked.connect(self.open_in_live)
+
+        self.order_scroll_area = QScrollArea()
+        self.order_scroll_area.setWidgetResizable(True)
+        self.order_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.order_container = QWidget()
+        self.order_layout = QVBoxLayout(self.order_container)
+        self.order_layout.setSpacing(8)
+        self.order_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.order_scroll_area.setWidget(self.order_container)
+
+        self.history_link = QPushButton("📜 Histórico de execuções")
+        self.history_link.setStyleSheet(
+            "QPushButton { background: transparent; color: #64748b; border: none; "
+            "text-align: left; padding: 4px; font-size: 11px; }"
+            "QPushButton:hover { color: #00BFA5; }"
+        )
+        self.history_link.clicked.connect(self.show_history)
+
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.addWidget(self.order_header)
+        right_layout.addWidget(self.order_summary)
+        right_layout.addWidget(self.open_live_btn)
+        right_layout.addWidget(self.order_scroll_area, 1)
+        right_layout.addWidget(self.history_link)
+
+        # ===== Layout principal =====
+        main_layout = QHBoxLayout(self)
+        main_layout.setSpacing(12)
+        main_layout.addWidget(left_panel, 1)
+        main_layout.addWidget(center_panel, 2)
+        main_layout.addWidget(right_panel, 2)
+
         self.refresh()
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Setlists"))
-        left.addWidget(self.setlists)
-        left.addWidget(self.new_button)
-        left.addWidget(self.rename_button)
-        left.addWidget(self.delete_button)
-        center = QVBoxLayout()
-        center.addWidget(QLabel("Biblioteca"))
-        center.addWidget(self.songs)
-        center.addWidget(self.add_button)
-        right = QVBoxLayout()
-        right.addWidget(QLabel("Ordem do repertório"))
-        right.addWidget(self.selected_songs)
-        right.addWidget(self.up_button)
-        right.addWidget(self.down_button)
-        right.addWidget(self.remove_button)
-        right.addWidget(self.history_button)
-        layout = QHBoxLayout(self)
-        layout.addLayout(left, 1)
-        layout.addLayout(center, 2)
-        layout.addLayout(right, 2)
 
+    # ===== Helpers de estilo =====
+    @staticmethod
+    def _filter_style(active: bool) -> str:
+        if active:
+            return ("QPushButton { background: #00BFA5; color: #0f172a; border: none; "
+                    "border-radius: 12px; padding: 4px 10px; font-size: 11px; font-weight: bold; }")
+        return ("QPushButton { background: #1e293b; color: #94a3b8; border: 1px solid #334155; "
+                "border-radius: 12px; padding: 4px 10px; font-size: 11px; }"
+                "QPushButton:hover { border-color: #00BFA5; color: #f8fafc; }")
+
+    # ===== Filtros e busca =====
+    def _on_filter_clicked(self, label: str) -> None:
+        self.active_filter = label
+        for btn in self.filter_bar.findChildren(QPushButton):
+            btn.setStyleSheet(self._filter_style(btn.text() == label))
+        self._render_library()
+
+    def _on_search_changed(self, text: str) -> None:
+        self.search_query = text.strip().casefold()
+        self._render_library()
+
+    def _filtered_songs(self) -> list[sqlite3.Row]:
+        songs = self.database.songs()
+        if self.search_query:
+            filtered = []
+            for s in songs:
+                title = s["title"] if "title" in s.keys() else ""
+                artist = s["artist"] if "artist" in s.keys() else ""
+                musical_key = s["musical_key"] if "musical_key" in s.keys() else ""
+                original_key = s["original_key"] if "original_key" in s.keys() else ""
+                if (self.search_query in (title or "").casefold()
+                    or self.search_query in (artist or "").casefold()
+                    or self.search_query in (musical_key or "").casefold()
+                    or self.search_query in (original_key or "").casefold()):
+                    filtered.append(s)
+            songs = filtered
+        if self.active_filter == "Com Loop":
+            songs = [s for s in songs if "loop_path" in s.keys() and s["loop_path"]]
+        elif self.active_filter == "Por Tom":
+            songs = [s for s in songs if ("musical_key" in s.keys() and s["musical_key"]) or ("original_key" in s.keys() and s["original_key"])]
+        elif self.active_filter == "Recentes":
+            songs = sorted(songs, key=lambda s: s["id"] if "id" in s.keys() else 0, reverse=True)[:30]
+        return songs
+    
+    # ===== Renderização =====
     def refresh(self) -> None:
-        current = self.setlists.currentItem().data(Qt.ItemDataRole.UserRole) if self.setlists.currentItem() else None
-        self.setlists.clear()
-        for row in self.database.setlists():
-            item = QListWidgetItem(row["name"])
-            item.setData(Qt.ItemDataRole.UserRole, row["id"])
-            self.setlists.addItem(item)
-        self.songs.clear()
-        for row in self.database.songs():
-            item = QListWidgetItem(row["title"])
-            item.setData(Qt.ItemDataRole.UserRole, row["id"])
-            self.songs.addItem(item)
-        if current:
-            for index in range(self.setlists.count()):
-                if self.setlists.item(index).data(Qt.ItemDataRole.UserRole) == current:
-                    self.setlists.setCurrentRow(index)
-                    break
-        self.refresh_selected()
+        self._render_setlists()
+        self._render_library()
+        self._render_order()
 
-    def refresh_selected(self) -> None:
-        self.selected_songs.clear()
-        if not self.setlists.currentItem():
+    def _render_setlists(self) -> None:
+        while self.setlist_layout.count():
+            item = self.setlist_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        synced_ids = self.database.synchronized_setlist_ids()
+        for row in self.database.setlists():
+            sid = int(row["id"])
+            count = self.database.setlist_song_count(sid)
+            duration = format_time(self.database.setlist_duration_ms(sid))
+            # Converte sqlite3.Row para dict para poder adicionar campo "meta"
+            row_dict = {
+                "id": row["id"],
+                "name": row["name"],
+                "meta": f"{count} música{'s' if count != 1 else ''} • {duration}",
+            }
+            card = SetlistCard(
+                row_dict,
+                is_synced=sid in synced_ids,
+                is_selected=(self.current_setlist_id == sid),
+            )
+            card.selected.connect(self.select_setlist)
+            card.rename_requested.connect(self.rename_setlist)
+            card.delete_requested.connect(self.delete_setlist)
+            self.setlist_layout.addWidget(card)
+        self.setlist_layout.addStretch()
+    
+    def _render_library(self) -> None:
+        while self.library_layout.count():
+            item = self.library_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        for row in self._filtered_songs():
+            # Converte sqlite3.Row para dict
+            row_dict = {
+                "id": row["id"],
+                "title": row["title"],
+                "artist": row["artist"] if "artist" in row.keys() else "",
+                "bpm": row["bpm"] if "bpm" in row.keys() else None,
+                "musical_key": row["musical_key"] if "musical_key" in row.keys() else "",
+                "original_key": row["original_key"] if "original_key" in row.keys() else "",
+                "duration_ms": row["duration_ms"] if "duration_ms" in row.keys() else 0,
+                "thumbnail": row["thumbnail"] if "thumbnail" in row.keys() else None,
+            }
+            card = LibrarySongCard(row_dict)
+            card.add_to_setlist.connect(self.add_song_by_id)
+            card.song_selected.connect(self.select_song_in_library)
+            self.library_layout.addWidget(card)
+        self.library_layout.addStretch()
+   
+    def _render_order(self) -> None:
+        while self.order_layout.count():
+            item = self.order_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if self.current_setlist_id is None:
+            self.order_summary.setText("Nenhuma setlist selecionada")
+            self.open_live_btn.setEnabled(False)
+            empty = QLabel("Selecione uma setlist à esquerda.")
+            empty.setStyleSheet("color: #64748b; font-size: 13px; padding: 20px;")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.order_layout.addWidget(empty)
+            self.order_layout.addStretch()
             return
-        for row in self.database.setlist_songs(self.setlists.currentItem().data(Qt.ItemDataRole.UserRole)):
-            item = QListWidgetItem(row["title"])
-            item.setData(Qt.ItemDataRole.UserRole, row["id"])
-            self.selected_songs.addItem(item)
+
+        setlist_row = next(
+            (r for r in self.database.setlists() if int(r["id"]) == self.current_setlist_id), None
+        )
+        if not setlist_row:
+            return
+
+        songs = self.database.setlist_songs(self.current_setlist_id)
+        count = len(songs)
+        # sqlite3.Row não tem .get(), use colchetes com verificação de chave
+        total_ms = sum(int(s["duration_ms"] if "duration_ms" in s.keys() and s["duration_ms"] else 0) for s in songs)
+        self.order_summary.setText(f"{setlist_row['name']} — {count} música{'s' if count != 1 else ''} • {format_time(total_ms)}")
+        self.open_live_btn.setEnabled(count > 0)
+
+        if not songs:
+            empty = QLabel("Adicione músicas da biblioteca usando o botão +")
+            empty.setStyleSheet("color: #64748b; font-size: 13px; padding: 20px;")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.order_layout.addWidget(empty)
+            self.order_layout.addStretch()
+            return
+
+        prev_key = None
+        for idx, song in enumerate(songs, start=1):
+            # Acesso seguro via colchetes
+            song_key = ""
+            if "musical_key" in song.keys():
+                song_key = song["musical_key"] or ""
+            if not song_key and "original_key" in song.keys():
+                song_key = song["original_key"] or ""
+            transition = ""
+            if prev_key and song_key and prev_key != song_key:
+                transition = f"{prev_key} → {song_key}"
+            card = SetlistSongCard(dict(song), position=idx, key_transition=transition)
+            card.move_up.connect(lambda sid=song["id"]: self.move_song(-1, sid))
+            card.move_down.connect(lambda sid=song["id"]: self.move_song(1, sid))
+            card.remove.connect(self.remove_song_by_id)
+            self.order_layout.addWidget(card)
+            prev_key = song_key
+
+        self.order_layout.addStretch()
+
+    # ===== Ações =====
+    def select_setlist(self, setlist_id: int) -> None:
+        self.current_setlist_id = setlist_id
+        self._render_setlists()
+        self._render_order()
+
+    def select_song_in_library(self, song_id: int) -> None:
+        # Apenas para futura integração (ex.: abrir editor)
+        pass
+
+    def add_song_by_id(self, song_id: int) -> None:
+        if self.current_setlist_id is None:
+            QMessageBox.information(self, "Setlist", "Selecione uma setlist primeiro.")
+            return
+        self.database.add_to_setlist(self.current_setlist_id, song_id)
+        self._render_order()  # Renderiza a ordem após adicionar
+        self._render_setlists()  # Atualiza a contagem de músicas
+        self.setlist_changed.emit()
+
+    def remove_song_by_id(self, song_id: int) -> None:
+        if self.current_setlist_id is None:
+            return
+        self.database.remove_from_setlist(self.current_setlist_id, song_id)
+        self._render_order()
+        self._render_setlists()
+        self.setlist_changed.emit()
+
+    def move_song(self, direction: int, song_id: int) -> None:
+        if self.current_setlist_id is None:
+            return
+        self.database.move_in_setlist(self.current_setlist_id, song_id, direction)
+        self._render_order()
+        self.setlist_changed.emit()
 
     def create_setlist(self) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Novo setlist")
-        field = QTextEdit()
-        field.setFixedHeight(40)
+        dialog.setMinimumWidth(360)
+        field = QLineEdit()
+        field.setPlaceholderText("Nome da setlist")
+        field.setStyleSheet(
+            "QLineEdit { background: #1e293b; border: 1px solid #334155; border-radius: 6px; "
+            "padding: 8px; color: #f8fafc; }"
+        )
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout = QVBoxLayout(dialog)
         layout.addWidget(field)
         layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted and field.toPlainText().strip():
-            self.database.create_setlist(field.toPlainText().strip())
+        if dialog.exec() == QDialog.DialogCode.Accepted and field.text().strip():
+            self.database.create_setlist(field.text().strip())
             self.refresh()
             self.setlist_changed.emit()
 
-    def delete_setlist(self) -> None:
-        if self.setlists.currentItem():
-            setlist_id = int(self.setlists.currentItem().data(Qt.ItemDataRole.UserRole))
-            setlist_name = self.setlists.currentItem().text()
-            song_count = self.database.setlist_song_count(setlist_id)
-            if song_count:
-                answer = QMessageBox.question(
-                    self,
-                    "Remover setlist",
-                    f"A setlist '{setlist_name}' possui {song_count} música(s).\n"
-                    "Remover a setlist e liberar essas músicas para a biblioteca?",
-                )
-                if answer != QMessageBox.StandardButton.Yes:
-                    return
-            self.database.delete_setlist(setlist_id)
-            self.refresh()
-            self.setlist_changed.emit()
+    def delete_setlist(self, setlist_id: int) -> None:
+        row = next((r for r in self.database.setlists() if int(r["id"]) == setlist_id), None)
+        if not row:
+            return
+        setlist_name = row["name"]
+        song_count = self.database.setlist_song_count(setlist_id)
+        if song_count:
+            answer = QMessageBox.question(
+                self, "Remover setlist",
+                f"A setlist '{setlist_name}' possui {song_count} música(s).\n"
+                "Remover a setlist e liberar essas músicas para a biblioteca?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self.database.delete_setlist(setlist_id)
+        if self.current_setlist_id == setlist_id:
+            self.current_setlist_id = None
+        self.refresh()
+        self.setlist_changed.emit()
 
-    def rename_setlist(self) -> None:
-        if not self.setlists.currentItem():
+    def rename_setlist(self, setlist_id: int) -> None:
+        row = next((r for r in self.database.setlists() if int(r["id"]) == setlist_id), None)
+        if not row:
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("Renomear setlist")
-        field = QTextEdit(self.setlists.currentItem().text())
-        field.setFixedHeight(40)
+        dialog.setMinimumWidth(360)
+        field = QLineEdit(row["name"])
+        field.setStyleSheet(
+            "QLineEdit { background: #1e293b; border: 1px solid #334155; border-radius: 6px; "
+            "padding: 8px; color: #f8fafc; }"
+        )
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout = QVBoxLayout(dialog)
         layout.addWidget(field)
         layout.addWidget(buttons)
-        if dialog.exec() == QDialog.DialogCode.Accepted and field.toPlainText().strip():
-            self.database.rename_setlist(
-                self.setlists.currentItem().data(Qt.ItemDataRole.UserRole), field.toPlainText().strip()
-            )
+        if dialog.exec() == QDialog.DialogCode.Accepted and field.text().strip():
+            self.database.rename_setlist(setlist_id, field.text().strip())
             self.refresh()
             self.setlist_changed.emit()
 
-    def add_song(self) -> None:
-        if self.setlists.currentItem() and self.songs.currentItem():
-            self.database.add_to_setlist(
-                self.setlists.currentItem().data(Qt.ItemDataRole.UserRole),
-                self.songs.currentItem().data(Qt.ItemDataRole.UserRole),
-            )
-            self.refresh_selected()
-            self.setlist_changed.emit()
-
-    def remove_song(self) -> None:
-        if self.setlists.currentItem() and self.selected_songs.currentItem():
-            self.database.remove_from_setlist(
-                self.setlists.currentItem().data(Qt.ItemDataRole.UserRole),
-                self.selected_songs.currentItem().data(Qt.ItemDataRole.UserRole),
-            )
-            self.refresh_selected()
-            self.setlist_changed.emit()
-
-    def move_song(self, direction: int) -> None:
-        if self.setlists.currentItem() and self.selected_songs.currentItem():
-            self.database.move_in_setlist(
-                self.setlists.currentItem().data(Qt.ItemDataRole.UserRole),
-                self.selected_songs.currentItem().data(Qt.ItemDataRole.UserRole),
-                direction,
-            )
-            self.refresh_selected()
-            self.setlist_changed.emit()
+    def open_in_live(self) -> None:
+        self.open_live_requested.emit()
+        # Sinal para a MainWindow trocar para a aba Ao Vivo
+        QMessageBox.information(self, "Ao Vivo", "Função 'Abrir no Ao Vivo' será conectada à MainWindow.")
 
     def show_history(self) -> None:
         dialog = QDialog(self)
         dialog.setWindowTitle("Histórico de execuções")
+        dialog.setMinimumWidth(600)
+        dialog.setStyleSheet("QDialog { background: #0f172a; } QLabel { color: #f8fafc; }")
         table = QTableWidget(0, 3)
         table.setHorizontalHeaderLabels(["Setlist", "Início", "Duração"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.setStyleSheet(
+            "QTableWidget { background: #1e293b; color: #f8fafc; gridline-color: #334155; }"
+            "QHeaderView::section { background: #0f172a; color: #f8fafc; padding: 6px; }"
+        )
         for row in self.database.performance_history():
             index = table.rowCount()
             table.insertRow(index)
@@ -2186,9 +3496,7 @@ class SetlistPage(QWidget):
                 table.setItem(index, column, QTableWidgetItem(str(value)))
         layout = QVBoxLayout(dialog)
         layout.addWidget(table)
-        dialog.resize(650, 300)
         dialog.exec()
-
 
 class RemoteControlServer:
     def __init__(self, controller: "LivePage", host: str = "0.0.0.0", port: int = 8765) -> None:
@@ -3066,7 +4374,11 @@ class LivePage(QWidget):
         self.remote_bpm = song["bpm"]
         self.live_bpm = float(song["bpm"]) if song["bpm"] else None
         self.player.stop()
-        self.player.setSource(QUrl.fromLocalFile(song["file_path"]))
+        audio_path = str(song["file_path"] or "")
+        if audio_path.startswith(("youtube://", "created://")) or not Path(audio_path).is_file():
+            self.player.setSource(QUrl())
+        else:
+            self.player.setSource(QUrl.fromLocalFile(audio_path))
         self.current_sections = self.database.sections(song["id"])
         self.current_chords = self.database.song_chords(song["id"])
         self.stage_notes.setText(f"Notas: {song['stage_notes'] or '—'}")
@@ -3260,7 +4572,7 @@ class MainWindow(QMainWindow):
         icon_path = application_asset("app.svg")
         if icon_path.exists():
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.setMinimumSize(0, 0)
+        self.setMinimumSize(1024, 600)
         screen = QGuiApplication.primaryScreen()
         available_geometry = screen.availableGeometry() if screen else None
         if available_geometry:
@@ -3293,11 +4605,13 @@ class MainWindow(QMainWindow):
         self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
         self.fullscreen = False
         self.library.song_selected.connect(self.editor.load_song)
+        self.library.navigate_to_editor.connect(self.go_to_editor_tab)  # <--- ADICIONADO
         self.library.sync_requested.connect(self.open_sync_dialog)
         self.sync.sync_requested.connect(self.open_sync_dialog)
         self.editor.metadata_saved.connect(self.live.refresh_song_metadata)
         self.search.song_downloaded.connect(self.on_songs_downloaded)
         self.setlists.setlist_changed.connect(self.on_setlists_changed)
+        self.setlists.open_live_requested.connect(self.go_to_live_tab)
         tabs = ResponsiveTabWidget()
         tabs.addTab(self.search, "Buscar e baixar")
         tabs.addTab(self.library, "Biblioteca")
@@ -3309,9 +4623,27 @@ class MainWindow(QMainWindow):
         tabs.tabBar().setExpanding(False)
         tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
         self.setCentralWidget(tabs)
-        self.centralWidget().setMinimumSize(0, 0)
+        self.centralWidget().setMinimumSize(1024, 600)
         self.live.countdown_overlay.setParent(self)
         self.live.countdown_overlay.setGeometry(self.rect())
+        # Abre o perfil dedicado para autenticação do Chordify ao iniciar.
+        QTimer.singleShot(1200, self.open_chordify_login_on_startup)
+
+    def go_to_live_tab(self) -> None:
+        tabs = self.centralWidget()
+        for i in range(tabs.count()):
+            if tabs.widget(i) == self.live:
+                tabs.setCurrentIndex(i)
+                break
+
+    def open_chordify_login_on_startup(self) -> None:
+        if os.getenv("LIVE_SETLISTS_SKIP_CHORDIFY_LOGIN", "0").lower() in {"1", "true", "yes"}:
+            return
+        try:
+            open_chordify_login()
+        except Exception as error:
+            # Não impede a inicialização do Live Setlists se o Chrome não estiver disponível.
+            self.statusBar().showMessage(f"Login Chordify não aberto: {error}", 12000)
 
     def open_sync_dialog(self) -> None:
         if self.sync_server is None:
@@ -3332,6 +4664,14 @@ class MainWindow(QMainWindow):
     def on_songs_downloaded(self) -> None:
         self.database.scan_downloads()
         self.library.reload()
+
+    def go_to_editor_tab(self, song_id: int) -> None:
+        tabs = self.centralWidget()
+        for i in range(tabs.count()):
+            if tabs.widget(i) == self.editor:
+                tabs.setCurrentIndex(i)
+                break
+        self.editor.load_song(song_id)
 
     def on_setlists_changed(self) -> None:
         self.sync.refresh()
@@ -3360,6 +4700,27 @@ class MainWindow(QMainWindow):
 def main() -> int:
     application = QApplication(sys.argv)
     application.setStyle("Fusion")
+    application.setStyleSheet(
+        """
+        QWidget { background-color: #111214; color: #f4f4f5; font-size: 12px; }
+        QMainWindow { background: #111214; }
+        QTabWidget::pane { border: 1px solid #303238; background: #141519; border-radius: 8px; top: -1px; }
+        QTabBar::tab { background: #191b20; color: #a1a1aa; padding: 10px 16px; border: 1px solid #303238; border-bottom: none; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; }
+        QTabBar::tab:selected { background: #292c33; color: #fafafa; font-weight: 600; }
+        QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit { background: #1b1d22; border: 1px solid #3c4049; border-radius: 7px; padding: 7px 10px; color: #fafafa; selection-background-color: #365b50; }
+        QPushButton { background: #292c33; border: 1px solid #414550; border-radius: 7px; padding: 7px 13px; color: #fafafa; }
+        QPushButton:hover { background: #373b45; border-color: #626875; }
+        QPushButton:disabled { color: #71717a; background: #202126; border-color: #303238; }
+        QScrollArea { border: none; background: transparent; }
+        QCheckBox { spacing: 8px; }
+        QCheckBox::indicator { width: 18px; height: 18px; }
+        QCheckBox::indicator:unchecked { background: #24262c; border: 2px solid #858995; border-radius: 4px; }
+        QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #4ade80; border-radius: 4px; }
+        QMenu { background: #202229; border: 1px solid #414550; padding: 5px; }
+        QMenu::item { padding: 7px 24px; border-radius: 4px; }
+        QMenu::item:selected { background: #343842; }
+        """
+    )
     window = MainWindow()
     window.show()
     return application.exec()
