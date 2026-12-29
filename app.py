@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Any
 
 import requests
+import loops
 try:
     import yt_dlp
 except ImportError:
     yt_dlp = None
 from PySide6.QtCore import QAbstractTableModel, QThread, QModelIndex, QObject, QPointF, QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QSoundEffect
 from PySide6.QtWidgets import (
+    QPlainTextEdit,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -257,6 +259,10 @@ class Database:
             )
         if "stage_notes" not in song_columns:
             self.connection.execute("ALTER TABLE songs ADD COLUMN stage_notes TEXT DEFAULT ''")
+        if "loop_path" not in song_columns:
+            self.connection.execute("ALTER TABLE songs ADD COLUMN loop_path TEXT DEFAULT ''")
+        if "loop_volume" not in song_columns:
+            self.connection.execute("ALTER TABLE songs ADD COLUMN loop_volume INTEGER DEFAULT 80")
         if "sync_id" not in song_columns:
             self.connection.execute("ALTER TABLE songs ADD COLUMN sync_id TEXT")
             for row in self.connection.execute("SELECT id, file_path FROM songs").fetchall():
@@ -470,6 +476,12 @@ class Database:
         )
         self.connection.commit()
         return int(cursor.lastrowid)
+
+    def set_song_loop(self, song_id: int, loop_path: str, volume: int) -> None:
+        self.connection.execute(
+            "UPDATE songs SET loop_path = ?, loop_volume = ? WHERE id = ?", (loop_path, volume, song_id)
+        )
+        self.connection.commit()
 
     def sections(self, song_id: int) -> list[sqlite3.Row]:
         return self.connection.execute(
@@ -1162,8 +1174,28 @@ class LibraryPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setMinimumSectionSize(80)
+        widths = loops.load_setting("library_column_widths")
+        if not (isinstance(widths, list) and len(widths) == self.model.columnCount()):
+            widths = [280, 180, 110, 130, 420]
+        for column, width in enumerate(widths):
+            self.table.setColumnWidth(column, int(width))
+        self.widths_timer = QTimer(self)
+        self.widths_timer.setSingleShot(True)
+        self.widths_timer.setInterval(300)
+        self.widths_timer.timeout.connect(self.save_column_widths)
+        header.sectionResized.connect(lambda *_: self.widths_timer.start())
+        QGuiApplication.instance().aboutToQuit.connect(self.save_column_widths)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        folder_action = QAction("Abrir Pasta", self.table)
+        folder_action.triggered.connect(self.open_folder)
+        self.table.addAction(folder_action)
+        self.folder_button = QPushButton("Abrir Pasta")
+        self.folder_button.clicked.connect(self.open_folder)
+        self.folder_button.setEnabled(False)
         self.table.doubleClicked.connect(lambda index: self.song_selected.emit(self.model.rows[index.row()]["id"]))
         self.table.selectionModel().selectionChanged.connect(self.update_remove_button)
         self.import_button = QPushButton("Importar MP3")
@@ -1180,6 +1212,7 @@ class LibraryPage(QWidget):
         buttons = QHBoxLayout()
         buttons.addWidget(self.import_button)
         buttons.addWidget(self.redownload_button)
+        buttons.addWidget(self.folder_button)
         buttons.addWidget(self.refresh_button)
         buttons.addWidget(self.sync_button)
         buttons.addStretch()
@@ -1204,6 +1237,23 @@ class LibraryPage(QWidget):
     def update_remove_button(self, *_: object) -> None:
         selected = self.selected_song_ids()
         self.redownload_button.setEnabled(len(selected) == 1)
+        self.folder_button.setEnabled(len(selected) == 1)
+
+    def save_column_widths(self) -> None:
+        loops.save_setting(
+            "library_column_widths",
+            [self.table.columnWidth(column) for column in range(self.model.columnCount())],
+        )
+
+    def open_folder(self) -> None:
+        selected = self.selected_song_ids()
+        song = self.database.song(selected[0]) if len(selected) == 1 else None
+        if not song:
+            QMessageBox.information(self, "Abrir Pasta", "Selecione uma música.")
+            return
+        warning = loops.open_song_folder(song["file_path"])
+        if warning:
+            QMessageBox.warning(self, "Abrir Pasta", warning)
 
     def redownload_selected(self) -> None:
         song_ids = self.selected_song_ids()
@@ -1460,7 +1510,7 @@ class SongEditorPage(QWidget):
         self.stage_notes_input.setPlaceholderText("Nota de palco: entrada, dinâmica, solo...")
         self.save_notes_button = QPushButton("Salvar nota")
         self.export_markers_button = QPushButton("Exportar marcadores")
-        self.import_markers_button = QPushButton("Importar marcadores")
+        self.import_markers_button = QPushButton("Importar Marcadores (JSON)")
         self.metadata_label = QLabel("BPM: — | Tom: — | Cifras: —")
         self.chords = QTableWidget(0, 4)
         self.chords.setHorizontalHeaderLabels(["Acorde", "Início", "Fim", "Tempo"])
@@ -1521,6 +1571,30 @@ class SongEditorPage(QWidget):
         notes_controls.addWidget(self.export_markers_button)
         notes_controls.addWidget(self.import_markers_button)
         layout.addLayout(notes_controls)
+        self.loop_player = QMediaPlayer(self)
+        self.loop_output = QAudioOutput(self)
+        self.loop_player.setAudioOutput(self.loop_output)
+        self.loop_player.setLoops(-1)  # repetição contínua
+        self.loop_combo = QComboBox()
+        self.loop_combo.setMinimumWidth(220)
+        self.loop_combo.activated.connect(self.save_song_loop)
+        self.loop_volume = QSlider(Qt.Orientation.Horizontal)
+        self.loop_volume.setRange(0, 100)
+        self.loop_volume.setMaximumWidth(140)
+        self.loop_volume.valueChanged.connect(lambda value: self.loop_output.setVolume(value / 100))
+        self.loop_volume.sliderReleased.connect(self.save_song_loop)
+        self.loop_volume.actionTriggered.connect(lambda _: QTimer.singleShot(0, self.save_song_loop))
+        loop_controls = QHBoxLayout()
+        loop_controls.addWidget(QLabel("Loop da música:"))
+        loop_controls.addWidget(self.loop_combo, 1)
+        for text, slot in (("▶ Loop", self.play_loop), ("■ Loop", self.loop_player.stop),
+                           ("Pasta de loops…", self.choose_loops_dir)):
+            button = QPushButton(text)
+            button.clicked.connect(slot)
+            loop_controls.addWidget(button)
+        loop_controls.addWidget(QLabel("Volume:"))
+        loop_controls.addWidget(self.loop_volume)
+        layout.addLayout(loop_controls)
         layout.addWidget(self.metadata_label)
         layout.addWidget(self.markers)
         layout.addWidget(QLabel("Cifras sincronizadas"))
@@ -1531,6 +1605,7 @@ class SongEditorPage(QWidget):
         if not song:
             return
         self.song_id = song_id
+        self.refresh_loops()
         self.song_label.setText(f"{song['title']} — {song['file_path']}")
         self.player.setSource(QUrl.fromLocalFile(song["file_path"]))
         sections = self.database.sections(song_id)
@@ -1565,6 +1640,7 @@ class SongEditorPage(QWidget):
     def clear_song(self) -> None:
         self.song_id = None
         self.player.stop()
+        self.loop_player.stop()
         self.player.setSource(QUrl())
         self.song_label.setText("Nenhuma música selecionada")
         self.metadata_label.setText("BPM: — | Tom: — | Cifras: —")
@@ -1623,12 +1699,109 @@ class SongEditorPage(QWidget):
         Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         QMessageBox.information(self, "Exportação", "Marcadores exportados.")
 
+    def refresh_loops(self) -> None:
+        self.loop_player.stop()
+        song = self.database.song(self.song_id) if self.song_id is not None else None
+        saved = (song["loop_path"] if song else "") or ""
+        self.loop_combo.clear()
+        self.loop_combo.addItem("Sem loop", "")
+        for category, name, asset_path in loops.loop_catalog():
+            self.loop_combo.addItem(f"[{category}] {name}", asset_path)
+        if saved and self.loop_combo.findData(saved) < 0:
+            self.loop_combo.addItem(f"(não encontrado) {Path(saved).name}", saved)
+        self.loop_combo.setCurrentIndex(max(0, self.loop_combo.findData(saved)))
+        volume = song["loop_volume"] if song else None
+        self.loop_volume.setValue(80 if volume is None else volume)
+        self.loop_output.setVolume(self.loop_volume.value() / 100)
+
+    def save_song_loop(self, *_: object) -> None:
+        if self.song_id is None:
+            return
+        path = self.loop_combo.currentData() or ""
+        song = self.database.song(self.song_id)
+        changed = song is not None and path != (song["loop_path"] or "")
+        self.database.set_song_loop(self.song_id, path, self.loop_volume.value())
+        if changed:
+            playing = self.loop_player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+            self.loop_player.stop()
+            if playing and path:
+                self.play_loop()
+
+    def play_loop(self) -> None:
+        path = loops.loop_file(self.loop_combo.currentData() or "")
+        if path is None:
+            QMessageBox.information(self, "Loop", "Selecione um loop disponível (ou defina a pasta de loops).")
+            return
+        self.loop_player.setSource(QUrl.fromLocalFile(str(path)))
+        self.loop_player.play()
+
+    def choose_loops_dir(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Selecione assets/sounds/loops do projeto Android")
+        if folder:
+            loops.save_setting("loops_dir", folder)
+            self.refresh_loops()
+
+    def hideEvent(self, event) -> None:
+        self.loop_player.stop()
+        super().hideEvent(event)
+
+    def ask_markers_json(self) -> str | None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Importar Marcadores (JSON)")
+        dialog.resize(520, 380)
+        text = QPlainTextEdit()
+        text.setPlaceholderText('{"sections": [{"name": "Intro", "start_time": "00:00"}]}')
+
+        def open_file() -> None:
+            path, _ = QFileDialog.getOpenFileName(dialog, "Abrir JSON", "", "JSON (*.json)")
+            if not path:
+                return
+            try:
+                text.setPlainText(Path(path).read_text(encoding="utf-8-sig"))
+            except (OSError, UnicodeError) as error:
+                QMessageBox.warning(dialog, "Importação", f"Não foi possível ler o arquivo: {error}")
+
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("Cole o JSON abaixo ou abra um arquivo:"))
+        layout.addWidget(text)
+        buttons = QHBoxLayout()
+        for label, slot in (("Abrir arquivo .json…", open_file), ("Importar", dialog.accept), ("Cancelar", dialog.reject)):
+            button = QPushButton(label)
+            button.clicked.connect(slot)
+            buttons.addWidget(button)
+        layout.addLayout(buttons)
+        return text.toPlainText() if dialog.exec() == QDialog.DialogCode.Accepted else None
+
+    def import_sections(self, payload: object) -> None:
+        song = self.database.song(self.song_id) if self.song_id is not None else None
+        if not song:
+            raise ValueError("Selecione uma música primeiro.")
+        sections = loops.parse_sections(payload)
+        current = len(self.database.sections(self.song_id))
+        if current and QMessageBox.question(
+            self, "Importação", f"Substituir as {current} seção(ões) atuais por {len(sections)}?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.database.replace_sections(self.song_id, sections)
+        self.refresh_sections()
+        message = f"{len(sections)} seção(ões) importada(s)."
+        duration = song["duration_ms"] or 0
+        late = sum(1 for _, start in sections if duration and start > duration)
+        if late:
+            message += f"\nAtenção: {late} começa(m) depois do fim da música."
+        QMessageBox.information(self, "Importação", message)
+
     def import_markers(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Importar marcadores", "", "JSON (*.json)")
-        if not path:
+        text = self.ask_markers_json()
+        if text is None:
             return
         try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
+            payload = json.loads(text.lstrip("\ufeff"))
+            if not isinstance(payload, dict):
+                raise ValueError("O JSON precisa ser um objeto.")
+            if "sections" in payload:
+                self.import_sections(payload)
+                return
             if payload.get("format") != "live-setlists-markers" or payload.get("version") != 1:
                 raise ValueError("Formato de marcadores incompatível.")
             imported = 0

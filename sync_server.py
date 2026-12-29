@@ -244,6 +244,10 @@ class SyncServer:
                         "youtube_id": song["youtube_id"] or "",
                         "youtube_url": song["youtube_url"] or "",
                         "thumbnail": song["thumbnail"] or "",
+                        "loop": {
+                            "path": song["loop_path"],
+                            "volume": 80 if song["loop_volume"] is None else int(song["loop_volume"]),
+                        } if "loop_path" in song.keys() and song["loop_path"] else None,
                         "sections": sections[song["id"]],
                         "chords": chords[song["id"]],
                     }
