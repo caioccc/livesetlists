@@ -2067,10 +2067,9 @@ class SyncPage(QWidget):
             if len(missing) > 6:
                 preview += f"\n• ... e mais {len(missing) - 6}"
             self.status_label.setText(
-                "Atenção: estas músicas não têm áudio disponível no computador. "
-                "Baixe-as novamente ou importe os MP3 antes de sincronizar:\n" + preview
+                "Estas músicas vão para o tablet sem MP3 (sem canal FX):\n" + preview
             )
-            self.status_label.setStyleSheet("color: #b91c1c;")
+            self.status_label.setStyleSheet("color: #fbbf24;")
         else:
             self.status_label.setText(
                 "O tablet receberá somente as setlists marcadas e suas músicas/áudios."

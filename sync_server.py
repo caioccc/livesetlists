@@ -16,10 +16,23 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+try:
+    from . import loops
+    from .common import metronome_click_path
+    from .live_audio import PAD_CHANNELS, PAD_NAMES, pad_file
+except ImportError:
+    import loops
+    from common import metronome_click_path
+    from live_audio import PAD_CHANNELS, PAD_NAMES, pad_file
+
 logger = logging.getLogger("live-setlists.sync")
+# Nome de cada pad do tablet -> tom usado para localizar o arquivo.
+PAD_KEYS = dict(zip(PAD_NAMES, ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")))
 
 PROTOCOL_VERSION = 2
 FORMAT = "live-setlists-sync"
+CONTENT_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg",
+                 ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
 
 def _sync_id_for_file(file_path: str) -> str:
@@ -171,6 +184,46 @@ class SyncServer:
             self._fingerprints[sync_id] = (str(path), stat.st_mtime_ns, stat.st_size, value)
         return stat.st_size, value, True
 
+    def _file_info(self, path: Path | None) -> dict[str, Any] | None:
+        """Tamanho, hash e extensão para o tablet saber se precisa baixar de novo."""
+        if path is None:
+            return None
+        size, sha256, available = self._fingerprint(f"file:{path}", str(path))
+        return {"size": size, "sha256": sha256, "ext": path.suffix.lower()} if available else None
+
+    def _song_file(self, kind: str, sync_id: str) -> Path | None:
+        column = {"thumbnail": "thumbnail", "loop": "loop_path"}[kind]
+        connection = self._connect()
+        try:
+            row = connection.execute(f"SELECT {column} FROM songs WHERE sync_id = ?", (sync_id,)).fetchone()
+        finally:
+            connection.close()
+        value = str(row[0] or "") if row else ""
+        if not value or value.startswith("http"):
+            return None
+        if kind == "loop":
+            return loops.loop_file(value)
+        path = Path(value)
+        return path if path.is_file() and path.suffix.lower() in CONTENT_TYPES else None
+
+    def _stage_file(self, parts: list[str]) -> Path | None:
+        """Resolve /pad/<camada>/<nome> e /click sem aceitar caminhos do cliente."""
+        if parts == ["click"]:
+            path = metronome_click_path()
+            return path if path.is_file() else None
+        if len(parts) == 3 and parts[0] == "pad" and parts[1] in PAD_CHANNELS and parts[2] in PAD_KEYS:
+            return pad_file(parts[1], PAD_KEYS[parts[2]])
+        return None
+
+    def _stage_assets(self) -> dict[str, Any]:
+        pads = []
+        for layer in PAD_CHANNELS:
+            for name, key in PAD_KEYS.items():
+                info = self._file_info(pad_file(layer, key))
+                if info:
+                    pads.append({"layer": layer, "name": name, **info})
+        return {"click": self._file_info(self._stage_file(["click"])), "pads": pads}
+
     def library_payload(self) -> dict[str, Any]:
         connection = self._connect()
         try:
@@ -243,10 +296,17 @@ class SyncServer:
                         "stage_notes": song["stage_notes"] or "",
                         "youtube_id": song["youtube_id"] or "",
                         "youtube_url": song["youtube_url"] or "",
-                        "thumbnail": song["thumbnail"] or "",
+                        # Caminho local não serve para o tablet: ele baixa o arquivo pelo endpoint.
+                        "thumbnail": (
+                            song["thumbnail"] if str(song["thumbnail"] or "").startswith("http")
+                            else f"https://i.ytimg.com/vi/{song['youtube_id']}/hqdefault.jpg" if song["youtube_id"]
+                            else ""
+                        ),
+                        "thumbnail_file": self._file_info(self._song_file("thumbnail", sync_id)),
                         "loop": {
                             "path": song["loop_path"],
                             "volume": 80 if song["loop_volume"] is None else int(song["loop_volume"]),
+                            "file": self._file_info(self._song_file("loop", sync_id)),
                         } if "loop_path" in song.keys() and song["loop_path"] else None,
                         "sections": sections[song["id"]],
                         "chords": chords[song["id"]],
@@ -283,6 +343,7 @@ class SyncServer:
                 "generated_at": datetime.datetime.now().astimezone().isoformat(),
                 "songs": payload_songs,
                 "setlists": payload_setlists,
+                "assets": self._stage_assets(),
                 "unavailable_songs": unavailable_songs,
             }
         finally:
@@ -376,12 +437,21 @@ class SyncServer:
                     sync_id = path.rsplit("/", 1)[-1]
                     self._send_audio(sync_id, head)
                     return
+                parts = path.removeprefix("/api/sync/").split("/")
+                if len(parts) == 2 and parts[0] in ("thumbnail", "loop"):
+                    self._send_file(sync_server._song_file(parts[0], parts[1]), head)
+                    return
+                if parts[0] in ("pad", "click"):
+                    self._send_file(sync_server._stage_file(parts), head)
+                    return
                 self._send_error(404, "Rota não encontrada.")
 
             def _send_audio(self, sync_id: str, head: bool) -> None:
-                path = sync_server._audio_file(sync_id)
+                self._send_file(sync_server._audio_file(sync_id), head, sync_id)
+
+            def _send_file(self, path: Path | None, head: bool, etag: str = "") -> None:
                 if path is None:
-                    self._send_error(404, "Áudio não encontrado no desktop.")
+                    self._send_error(404, "Arquivo não encontrado no desktop.")
                     return
                 try:
                     size = path.stat().st_size
@@ -412,10 +482,10 @@ class SyncServer:
                         status = 206
                     length = max(0, end - start + 1)
                     self.send_response(status)
-                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Content-Type", CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream"))
                     self.send_header("Content-Length", str(length))
                     self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("ETag", f'"{sync_id}-{size}"')
+                    self.send_header("ETag", f'"{etag or path.name}-{size}"')
                     if status == 206:
                         self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
                     self.end_headers()
@@ -433,7 +503,7 @@ class SyncServer:
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 except OSError as error:
-                    logger.exception("Falha ao enviar áudio")
+                    logger.exception("Falha ao enviar arquivo")
                     try:
                         self._send_error(500, f"Falha ao enviar áudio: {error}")
                     except OSError:
