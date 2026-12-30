@@ -9,12 +9,14 @@ import secrets
 import socket
 import sqlite3
 import threading
+import time
 import uuid
 from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import urlopen
 
 try:
     from . import loops
@@ -31,6 +33,7 @@ PAD_KEYS = dict(zip(PAD_NAMES, ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab",
 
 PROTOCOL_VERSION = 2
 FORMAT = "live-setlists-sync"
+SYNC_IDLE_TIMEOUT = 5.0
 CONTENT_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav", ".ogg": "audio/ogg",
                  ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
 
@@ -61,6 +64,11 @@ class SyncServer:
         self.ip_address = ip_address or "127.0.0.1"
         self._fingerprints: dict[str, tuple[str, int, int, str | None]] = {}
         self._fingerprint_lock = threading.Lock()
+        self._activity_lock = threading.Lock()
+        self._last_seen_at: float | None = None
+        self._last_client_ip: str | None = None
+        self._active_sync: dict[str, Any] | None = None
+        self._last_sync: dict[str, Any] | None = None
         self.server: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port = port
@@ -128,6 +136,170 @@ class SyncServer:
         if self.thread is not None:
             self.thread.join(timeout=2)
             self.thread = None
+
+    @staticmethod
+    def _stage_for_path(path: str) -> str:
+        if path == "/api/sync/library":
+            return "setlists"
+        if path.startswith("/api/sync/audio/"):
+            return "mp3"
+        if path.startswith("/api/sync/thumbnail/"):
+            return "metadata"
+        if path.startswith(("/api/sync/loop/", "/api/sync/pad/", "/api/sync/click")):
+            return "loops"
+        return "setlists"
+
+    def _finish_sync_locked(self, now: float, mark_completed: bool = True) -> None:
+        sync = self._active_sync
+        if sync is None:
+            return
+        summary = {
+            key: sync[key]
+            for key in (
+                "setlists",
+                "songs",
+                "chords",
+                "markers",
+                "audio_downloads",
+                "total_bytes",
+                "transferred_bytes",
+            )
+        }
+        summary.update(
+            {
+                "started_at": sync["started_at"],
+                "finished_at": now,
+                "status": "completed" if mark_completed else "interrupted",
+                "progress": 100 if mark_completed else sync["progress"],
+            }
+        )
+        if mark_completed:
+            self._last_sync = summary
+        self._active_sync = None
+
+    def _refresh_progress_locked(self, sync: dict[str, Any]) -> None:
+        total = int(sync["total_bytes"] or 0)
+        if total > 0:
+            ratio = min(1.0, sync["transferred_bytes"] / total)
+            progress = 15 + int(ratio * 75)
+        else:
+            progress = 22 if sync["stage"] == "setlists" else 85
+        if sync["stage"] == "loops":
+            progress = max(progress, 92)
+        elif sync["stage"] == "metadata":
+            progress = max(progress, 96)
+        sync["progress"] = min(99, max(8, progress))
+
+    def _record_request(self, client_ip: str, path: str) -> None:
+        now = time.time()
+        with self._activity_lock:
+            self._last_seen_at = now
+            self._last_client_ip = client_ip
+            sync = self._active_sync
+            if sync is None or now - sync["last_activity_at"] > SYNC_IDLE_TIMEOUT:
+                self._finish_sync_locked(now, mark_completed=False)
+                return
+            sync["last_activity_at"] = now
+            sync["stage"] = self._stage_for_path(path)
+            sync["requests"] += 1
+            if path.startswith("/api/sync/audio/"):
+                name = sync["song_names"].get(path.rsplit("/", 1)[-1], "")
+                sync["audio_downloads"] += 1
+                sync["detail"] = f"Áudio MP3 • {name}" if name else "Transferindo áudio MP3"
+            elif path == "/api/sync/library":
+                sync["detail"] = "Biblioteca recebida pelo tablet"
+            elif sync["stage"] == "loops":
+                sync["detail"] = "Loops e pads de FX"
+            elif sync["stage"] == "metadata":
+                sync["detail"] = "Metadados e thumbnails"
+            self._refresh_progress_locked(sync)
+
+    def _record_bytes(self, sent_bytes: int) -> None:
+        if sent_bytes <= 0:
+            return
+        with self._activity_lock:
+            sync = self._active_sync
+            if sync is None:
+                return
+            sync["transferred_bytes"] += sent_bytes
+            total = int(sync["total_bytes"] or 0)
+            if total > 0:
+                sync["transferred_bytes"] = min(total, sync["transferred_bytes"])
+            self._refresh_progress_locked(sync)
+
+    def _begin_sync(self, payload: dict[str, Any], client_ip: str) -> None:
+        now = time.time()
+        songs = payload.get("songs") or []
+        with self._activity_lock:
+            self._last_seen_at = now
+            self._last_client_ip = client_ip
+            self._finish_sync_locked(now, mark_completed=False)
+            self._active_sync = {
+                "started_at": now,
+                "last_activity_at": now,
+                "stage": "setlists",
+                "progress": 10,
+                "detail": "Biblioteca enviada • aguardando transferência do tablet",
+                "total_bytes": sum(int(song.get("size") or 0) for song in songs if song.get("audio_available")),
+                "transferred_bytes": 0,
+                "setlists": len(payload.get("setlists") or []),
+                "songs": len(songs),
+                "chords": sum(len(song.get("chords") or []) for song in songs),
+                "markers": sum(len(song.get("sections") or []) for song in songs),
+                "audio_downloads": 0,
+                "requests": 0,
+                "song_names": {
+                    str(song.get("sync_id") or ""): str(song.get("file_name") or "")
+                    for song in songs
+                },
+            }
+
+    def snapshot(self) -> dict[str, Any]:
+        now = time.time()
+        with self._activity_lock:
+            if self._active_sync is not None and now - self._active_sync["last_activity_at"] >= SYNC_IDLE_TIMEOUT:
+                self._finish_sync_locked(now)
+            active = dict(self._active_sync) if self._active_sync is not None else None
+            if active is not None:
+                active.pop("song_names", None)
+            last_sync = dict(self._last_sync) if self._last_sync is not None else None
+        return {
+            "server_ok": self.server is not None,
+            "port": self.port,
+            "ip": self.ip_address,
+            "url": self.url,
+            "desktop_name": self.desktop_name,
+            "token": self.token,
+            "last_seen_at": self._last_seen_at,
+            "last_client_ip": self._last_client_ip,
+            "status": "syncing" if active is not None else "ready",
+            "active": active,
+            "last_sync": last_sync,
+        }
+
+    def check_connection(self, timeout: float = 2.0) -> dict[str, Any]:
+        started = time.monotonic()
+        try:
+            with urlopen(f"http://127.0.0.1:{self.port}/api/sync/health", timeout=timeout) as response:
+                health = json.loads(response.read().decode("utf-8"))
+            connection = self._connect()
+            try:
+                songs = connection.execute("SELECT COUNT(*) FROM songs").fetchone()[0]
+                setlists = connection.execute("SELECT COUNT(*) FROM setlists").fetchone()[0]
+            finally:
+                connection.close()
+            return {
+                "ok": True,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "health": health,
+                "info": {"songs": songs, "setlists": setlists},
+            }
+        except (OSError, ValueError, json.JSONDecodeError, sqlite3.Error) as error:
+            return {
+                "ok": False,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "error": str(error),
+            }
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.db_path, timeout=10)
@@ -376,7 +548,12 @@ class SyncServer:
                 return (query.get("token") or [""])[0]
 
             def _authorized(self) -> bool:
-                return hmac.compare_digest(self._token(), sync_server.token)
+                authorized = hmac.compare_digest(self._token(), sync_server.token)
+                if authorized:
+                    sync_server._record_request(
+                        self.client_address[0], unquote(urlparse(self.path).path)
+                    )
+                return authorized
 
             def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -428,7 +605,9 @@ class SyncServer:
                     return
                 if path == "/api/sync/library":
                     try:
-                        self._send_json(sync_server.library_payload())
+                        payload = sync_server.library_payload()
+                        sync_server._begin_sync(payload, self.client_address[0])
+                        self._send_json(payload)
                     except (OSError, sqlite3.Error) as error:
                         logger.exception("Falha ao montar biblioteca de sincronização")
                         self._send_error(500, f"Falha ao ler biblioteca: {error}")
@@ -500,6 +679,8 @@ class SyncServer:
                                 break
                             self.wfile.write(chunk)
                             remaining -= len(chunk)
+                    if not head:
+                        sync_server._record_bytes(length)
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 except OSError as error:

@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import os
 import time
+import datetime
 import re
 import json
 import threading
@@ -39,8 +40,6 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -75,8 +74,10 @@ except ImportError:
 
 try:
     from .sync_server import SyncServer
+    from .sync_page import SyncPage, SyncTabBadge
 except ImportError:
     from sync_server import SyncServer
+    from sync_page import SyncPage, SyncTabBadge
 
 try:
     import qrcode
@@ -207,6 +208,8 @@ class Database:
         }
         if "sync_id" not in setlist_columns:
             self.connection.execute("ALTER TABLE setlists ADD COLUMN sync_id TEXT")
+        if "updated_at" not in setlist_columns:
+            self.connection.execute("ALTER TABLE setlists ADD COLUMN updated_at TEXT")
         for row in self.connection.execute(
             "SELECT id FROM setlists WHERE sync_id IS NULL OR sync_id = ''"
         ).fetchall():
@@ -622,10 +625,104 @@ class Database:
             self.connection.execute("DELETE FROM sync_setlists WHERE setlist_id = ?", (setlist_id,))
         self.connection.commit()
 
+    @staticmethod
+    def _now_iso() -> str:
+        return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+    def _touch_setlist(self, setlist_id: int) -> None:
+        self.connection.execute(
+            "UPDATE setlists SET updated_at = ? WHERE id = ?", (self._now_iso(), setlist_id)
+        )
+
+    def setlist_sync_stats(self) -> list[dict[str, Any]]:
+        selected = self.synchronized_setlist_ids()
+        members: dict[int, list[sqlite3.Row]] = {}
+        member_rows = self.connection.execute(
+            """
+            SELECT ss.setlist_id, s.duration_ms, s.file_path
+            FROM setlist_songs ss JOIN songs s ON s.id = ss.song_id
+            """
+        ).fetchall()
+        for row in member_rows:
+            members.setdefault(int(row["setlist_id"]), []).append(row)
+        stats: list[dict[str, Any]] = []
+        for row in self.setlists():
+            setlist_id = int(row["id"])
+            songs = members.get(setlist_id, [])
+            ready = 0
+            mtimes: list[float] = []
+            for song in songs:
+                path = Path(song["file_path"] or "")
+                if path.is_file():
+                    ready += 1
+                    try:
+                        mtimes.append(path.stat().st_mtime)
+                    except OSError:
+                        pass
+            updated_at = row["updated_at"] or (max(mtimes) if mtimes else None)
+            stats.append(
+                {
+                    "id": setlist_id,
+                    "name": row["name"],
+                    "selected": setlist_id in selected,
+                    "song_count": len(songs),
+                    "duration_ms": sum(int(song["duration_ms"] or 0) for song in songs),
+                    "mp3_ready": ready,
+                    "mp3_missing": len(songs) - ready,
+                    "updated_at": updated_at,
+                }
+            )
+        return stats
+
+    def sync_summary(self) -> dict[str, Any]:
+        stats = self.setlist_sync_stats()
+        chosen_count = sum(1 for item in stats if item["selected"])
+        song_rows = self.connection.execute(
+            """
+            SELECT DISTINCT s.id, s.title, s.file_path
+            FROM songs s
+            JOIN setlist_songs members ON members.song_id = s.id
+            JOIN sync_setlists selected ON selected.setlist_id = members.setlist_id
+            ORDER BY s.title COLLATE NOCASE
+            """
+        ).fetchall()
+        missing_titles: list[str] = []
+        ready = 0
+        for row in song_rows:
+            if Path(row["file_path"] or "").is_file():
+                ready += 1
+            else:
+                missing_titles.append(row["title"])
+        song_ids = [int(row["id"]) for row in song_rows]
+        chords = 0
+        markers = 0
+        if song_ids:
+            placeholders = ",".join("?" for _ in song_ids)
+            chords = int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) FROM song_chords WHERE song_id IN ({placeholders})", song_ids
+                ).fetchone()[0]
+            )
+            markers = int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) FROM sections WHERE song_id IN ({placeholders})", song_ids
+                ).fetchone()[0]
+            )
+        return {
+            "setlists": chosen_count,
+            "total_setlists": len(stats),
+            "songs": len(song_rows),
+            "mp3_ready": ready,
+            "mp3_missing": len(missing_titles),
+            "missing_titles": missing_titles,
+            "chords": chords,
+            "markers": markers,
+        }
+
     def create_setlist(self, name: str) -> int:
         cursor = self.connection.execute(
-            "INSERT INTO setlists (name, sync_id) VALUES (?, ?)",
-            (name, str(uuid.uuid4())),
+            "INSERT INTO setlists (name, sync_id, updated_at) VALUES (?, ?, ?)",
+            (name, str(uuid.uuid4()), self._now_iso()),
         )
         self.connection.commit()
         return int(cursor.lastrowid)
@@ -642,6 +739,7 @@ class Database:
 
     def rename_setlist(self, setlist_id: int, name: str) -> None:
         self.connection.execute("UPDATE setlists SET name = ? WHERE id = ?", (name, setlist_id))
+        self._touch_setlist(setlist_id)
         self.connection.commit()
 
     def setlist_songs(self, setlist_id: int) -> list[sqlite3.Row]:
@@ -661,12 +759,14 @@ class Database:
             "INSERT OR IGNORE INTO setlist_songs (setlist_id, song_id, position) VALUES (?, ?, ?)",
             (setlist_id, song_id, position),
         )
+        self._touch_setlist(setlist_id)
         self.connection.commit()
 
     def remove_from_setlist(self, setlist_id: int, song_id: int) -> None:
         self.connection.execute(
             "DELETE FROM setlist_songs WHERE setlist_id = ? AND song_id = ?", (setlist_id, song_id)
         )
+        self._touch_setlist(setlist_id)
         self.connection.commit()
 
     def move_in_setlist(self, setlist_id: int, song_id: int, direction: int) -> None:
@@ -683,6 +783,7 @@ class Database:
             "UPDATE setlist_songs SET position = ? WHERE setlist_id = ? AND song_id = ?",
             [(position, setlist_id, current_id) for position, current_id in enumerate(ids)],
         )
+        self._touch_setlist(setlist_id)
         self.connection.commit()
 
 
@@ -2314,14 +2415,22 @@ class SyncDialog(QDialog):
         self.server = server
         self.setWindowTitle("Sincronizar tablet")
         self.setMinimumWidth(440)
+        self.setStyleSheet(
+            "QDialog { background: #141519; }"
+            "QLabel { color: #f4f4f5; }"
+            "QPushButton { background: #1b1e24; color: #f4f4f5; border: 1px solid #3c4049; border-radius: 7px; }"
+            "QPushButton:hover { border-color: #00BFA5; color: #00BFA5; }"
+        )
         self.qr_label = QLabel()
         self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setStyleSheet("QLabel { background: #f8fafc; border: 1px solid #2c2f37; border-radius: 10px; padding: 8px; }")
         self.url_input = QLineEdit(server.url)
         self.url_input.setReadOnly(True)
         self.token_input = QLineEdit(server.token)
         self.token_input.setReadOnly(True)
         self.info_label = QLabel()
         self.info_label.setWordWrap(True)
+        self.info_label.setStyleSheet("QLabel { color: #94a3b8; font-size: 11px; }")
         copy_url = QPushButton("Copiar URL")
         copy_url.clicked.connect(lambda: QApplication.clipboard().setText(self.url_input.text()))
         copy_token = QPushButton("Copiar token")
@@ -2337,12 +2446,12 @@ class SyncDialog(QDialog):
         form.addRow("Token", self.token_input)
         layout = QVBoxLayout(self)
         layout.addWidget(self.qr_label)
-        layout.addWidget(
-            QLabel(
-                "No tablet, abra Sincronizar com desktop e escaneie o código.\n"
-                "Mantenha o desktop e o tablet na mesma rede Wi-Fi."
-            )
+        instructions = QLabel(
+            "No tablet, abra Sincronizar com desktop e escaneie o código.\n"
+            "Mantenha o desktop e o tablet na mesma rede Wi-Fi."
         )
+        instructions.setStyleSheet("QLabel { color: #94a3b8; font-size: 11px; }")
+        layout.addWidget(instructions)
         layout.addLayout(form)
         layout.addLayout(token_row)
         layout.addWidget(self.info_label)
@@ -2367,70 +2476,6 @@ class SyncDialog(QDialog):
         self.server.regenerate_token()
         self.token_input.setText(self.server.token)
         self.refresh()
-
-
-class SyncPage(QWidget):
-    sync_requested = Signal()
-
-    def __init__(self, database: Database) -> None:
-        super().__init__()
-        self.database = database
-        self.list_widget = QListWidget()
-        self.list_widget.itemChanged.connect(self.update_selection)
-        self.status_label = QLabel()
-        self.status_label.setWordWrap(True)
-        self.sync_button = QPushButton("Sincronizar tablet")
-        self.sync_button.clicked.connect(self.sync_requested.emit)
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Lista de sincronização"))
-        layout.addWidget(
-            QLabel(
-                "Selecione as setlists que devem existir no tablet. "
-                "A biblioteca do desktop permanece completa e nunca é apagada."
-            )
-        )
-        layout.addWidget(self.list_widget)
-        layout.addWidget(self.status_label)
-        layout.addWidget(self.sync_button)
-        self.refresh()
-
-    def refresh(self) -> None:
-        selected = self.database.synchronized_setlist_ids()
-        self.list_widget.blockSignals(True)
-        self.list_widget.clear()
-        for row in self.database.setlists():
-            item = QListWidgetItem(row["name"])
-            item.setData(Qt.ItemDataRole.UserRole, row["id"])
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if row["id"] in selected else Qt.CheckState.Unchecked
-            )
-            self.list_widget.addItem(item)
-        self.list_widget.blockSignals(False)
-        missing = [
-            row["title"]
-            for row in self.database.synchronized_songs_missing_audio()
-            if not Path(row["file_path"]).is_file()
-        ]
-        if missing:
-            preview = "\n".join(f"• {title}" for title in missing[:6])
-            if len(missing) > 6:
-                preview += f"\n• ... e mais {len(missing) - 6}"
-            self.status_label.setText(
-                "Estas músicas vão para o tablet sem MP3 (sem canal FX):\n" + preview
-            )
-            self.status_label.setStyleSheet("color: #fbbf24;")
-        else:
-            self.status_label.setText(
-                "O tablet receberá somente as setlists marcadas e suas músicas/áudios."
-            )
-            self.status_label.setStyleSheet("")
-
-    def update_selection(self, item: QListWidgetItem) -> None:
-        setlist_id = int(item.data(Qt.ItemDataRole.UserRole))
-        self.database.set_setlist_synchronized(
-            setlist_id, item.checkState() == Qt.CheckState.Checked
-        )
 
 
 class SongEditorPage(QWidget):
@@ -3693,7 +3738,7 @@ class MainWindow(QMainWindow):
         self.library = LibraryPage(self.database)
         self.editor = SongEditorPage(self.database)
         self.setlists = SetlistPage(self.database)
-        self.sync = SyncPage(self.database)
+        self.sync = SyncPage(self.database, self.sync_server)
         self.live = LivePage(self.database)
         self.fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_F11), self)
         self.fullscreen_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -3703,6 +3748,7 @@ class MainWindow(QMainWindow):
         self.library.navigate_to_editor.connect(self.go_to_editor_tab)  # <--- ADICIONADO
         self.library.sync_requested.connect(self.open_sync_dialog)
         self.sync.sync_requested.connect(self.open_sync_dialog)
+        self.sync.status_message.connect(lambda text: self.statusBar().showMessage(text, 6000))
         self.editor.metadata_saved.connect(self.live.refresh_song_metadata)
         self.search.song_downloaded.connect(self.on_songs_downloaded)
         self.setlists.setlist_changed.connect(self.on_setlists_changed)
@@ -3717,6 +3763,11 @@ class MainWindow(QMainWindow):
         tabs.tabBar().setUsesScrollButtons(True)
         tabs.tabBar().setExpanding(False)
         tabs.tabBar().setElideMode(Qt.TextElideMode.ElideRight)
+        self.sync_tab_badge = SyncTabBadge()
+        self.sync.sync_activity.connect(self.sync_tab_badge.update_badge)
+        if self.sync_server is not None:
+            self.sync_tab_badge.update_badge(self.sync_server.snapshot())
+        tabs.setCornerWidget(self.sync_tab_badge, Qt.Corner.TopRightCorner)
         self.setCentralWidget(tabs)
         self.centralWidget().setMinimumSize(1024, 600)
         self.live.countdown_overlay.setParent(self)
@@ -3804,8 +3855,8 @@ def main() -> int:
         QWidget { background-color: #111214; color: #f4f4f5; font-size: 12px; }
         QMainWindow { background: #111214; }
         QTabWidget::pane { border: 1px solid #303238; background: #141519; border-radius: 8px; top: -1px; }
-        QTabBar::tab { background: #191b20; color: #a1a1aa; padding: 10px 16px; border: 1px solid #303238; border-bottom: none; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; }
-        QTabBar::tab:selected { background: #292c33; color: #fafafa; font-weight: 600; }
+        QTabBar::tab { background: #191b20; color: #a1a1aa; padding: 10px 16px; border: 1px solid #303238; border-bottom: 2px solid transparent; border-top-left-radius: 8px; border-top-right-radius: 8px; margin-right: 3px; }
+        QTabBar::tab:selected { background: #292c33; color: #00BFA5; font-weight: 600; border-bottom: 2px solid #00BFA5; }
         QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTextEdit { background: #1b1d22; border: 1px solid #3c4049; border-radius: 7px; padding: 7px 10px; color: #fafafa; selection-background-color: #365b50; }
         QPushButton { background: #292c33; border: 1px solid #414550; border-radius: 7px; padding: 7px 13px; color: #fafafa; }
         QPushButton:hover { background: #373b45; border-color: #626875; }
