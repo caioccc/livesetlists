@@ -67,10 +67,10 @@ except ImportError:
     from chordify_client import fetch_chordify, open_chordify_login, youtube_id_from_filename
 
 try:
-    from .common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address
+    from .common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address, ensure_check_icon, icon_button, make_icon, set_search_icon
     from .live_page import LivePage
 except ImportError:
-    from common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address
+    from common import application_asset, section_color, format_time, build_default_thumbnail, song_thumbnail_pixmap, local_ip_address, ensure_check_icon, icon_button, make_icon, set_search_icon
     from live_page import LivePage
 
 try:
@@ -833,19 +833,36 @@ class DownloadWorker(QObject):
                     raise RuntimeError("Item sem ID do YouTube.")
                 item["video_id"] = video_id
                 item["url"] = item.get("url") or f"https://www.youtube.com/watch?v={video_id}"
-                self.progress.emit({"status": "processando informações", "completed": index, "total": total})
+                title_label = item.get("title") or video_id
+                self.progress.emit({
+                    "status": "Obtendo informações e thumbnail do YouTube...",
+                    "song_title": title_label,
+                    "completed": index,
+                    "total": total,
+                })
                 item["thumbnail_path"] = self._download_thumbnail(item)
                 item["audio_path"] = None
                 item["audio_error"] = None
                 if self.download_mp3:
+                    self.progress.emit({
+                        "status": "Baixando MP3...",
+                        "song_title": title_label,
+                        "completed": index,
+                        "total": total,
+                    })
                     try:
                         item["audio_path"] = self._download_audio(item)
                         if not item["audio_path"]:
                             item["audio_error"] = "O yt-dlp não retornou um arquivo MP3."
                     except Exception as exc:
                         item["audio_error"] = str(exc)
+                self.progress.emit({
+                    "status": "Consultando cifras, tom e BPM no Chordify...",
+                    "song_title": title_label,
+                    "completed": index,
+                    "total": total,
+                })
                 try:
-                    # Consulta sempre executada, mesmo se o download do MP3 falhar ou estiver desativado.
                     chordify = fetch_chordify(video_id)
                     item["chordify"] = {
                         "bpm": chordify.get("bpm"),
@@ -861,6 +878,44 @@ class DownloadWorker(QObject):
             self.finished.emit({"status": "completed", "items": processed, "download_mp3": self.download_mp3})
         except Exception as exc:
             self.failed.emit(str(exc))
+            processed: list[dict[str, Any]] = []
+            try:
+                total = len(self.items)
+                for index, original in enumerate(self.items):
+                    item = dict(original)
+                    video_id = str(item.get("video_id") or item.get("id") or "").strip()
+                    if not video_id:
+                        raise RuntimeError("Item sem ID do YouTube.")
+                    item["video_id"] = video_id
+                    item["url"] = item.get("url") or f"https://www.youtube.com/watch?v={video_id}"
+                    self.progress.emit({"status": "processando informações", "completed": index, "total": total})
+                    item["thumbnail_path"] = self._download_thumbnail(item)
+                    item["audio_path"] = None
+                    item["audio_error"] = None
+                    if self.download_mp3:
+                        try:
+                            item["audio_path"] = self._download_audio(item)
+                            if not item["audio_path"]:
+                                item["audio_error"] = "O yt-dlp não retornou um arquivo MP3."
+                        except Exception as exc:
+                            item["audio_error"] = str(exc)
+                    try:
+                        # Consulta sempre executada, mesmo se o download do MP3 falhar ou estiver desativado.
+                        chordify = fetch_chordify(video_id)
+                        item["chordify"] = {
+                            "bpm": chordify.get("bpm"),
+                            "musical_key": chordify.get("musical_key") or "",
+                            "chords": chordify.get("chords") or [],
+                        }
+                        item["chordify_error"] = None
+                    except Exception as exc:
+                        item["chordify"] = None
+                        item["chordify_error"] = str(exc)
+                    processed.append(item)
+                    self.progress.emit({"status": "concluído", "completed": index + 1, "total": total})
+                self.finished.emit({"status": "completed", "items": processed, "download_mp3": self.download_mp3})
+            except Exception as exc:
+                self.failed.emit(str(exc))
 
 def normalize_download_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     normalized = []
@@ -880,6 +935,104 @@ def normalize_download_items(items: list[dict[str, Any]]) -> list[dict[str, Any]
     return normalized
 
 
+class BatchProcessingOverlay(QFrame):
+    """Overlay escurecido com loader centralizado para aguardar o processamento em lote."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("QFrame { background-color: rgba(4, 6, 10, 0.78); }")
+        self.hide()
+
+        outer = QVBoxLayout(self)
+        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        card = QFrame()
+        card.setObjectName("BatchLoaderCard")
+        card.setFixedWidth(480)
+        card.setStyleSheet(
+            "QFrame#BatchLoaderCard {"
+            "  background-color: #16181d;"
+            "  border: 1px solid #00BFA5;"
+            "  border-radius: 12px;"
+            "}"
+            "QFrame#BatchLoaderCard QLabel {"
+            "  background: transparent;"
+            "  border: none;"
+            "}"
+        )
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(24, 22, 24, 22)
+        card_layout.setSpacing(10)
+
+        self.title_label = QLabel("Processando músicas...")
+        self.title_label.setStyleSheet("color: #f8fafc; font-size: 16px; font-weight: 700;")
+
+        self.song_label = QLabel("Preparando fila...")
+        self.song_label.setStyleSheet("color: #00BFA5; font-size: 12px; font-weight: 600;")
+        self.song_label.setWordWrap(True)
+
+        self.step_label = QLabel("YouTube • Thumbnail • Chordify")
+        self.step_label.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        self.step_label.setWordWrap(True)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar {"
+            "  background-color: #23262e;"
+            "  border: 1px solid #343842;"
+            "  border-radius: 6px;"
+            "  height: 20px;"
+            "  text-align: center;"
+            "  color: #f8fafc;"
+            "  font-weight: 600;"
+            "}"
+            "QProgressBar::chunk {"
+            "  background-color: #00BFA5;"
+            "  border-radius: 5px;"
+            "}"
+        )
+
+        self.hint_label = QLabel("Aguarde a conclusão de todas as músicas antes de continuar.")
+        self.hint_label.setStyleSheet("color: #71717a; font-size: 11px;")
+
+        card_layout.addWidget(self.title_label)
+        card_layout.addWidget(self.song_label)
+        card_layout.addWidget(self.step_label)
+        card_layout.addWidget(self.progress_bar)
+        card_layout.addWidget(self.hint_label)
+        outer.addWidget(card)
+
+    def start_batch(self, total: int, download_mp3: bool) -> None:
+        self.title_label.setText(f"Processando músicas (0 de {total})")
+        self.song_label.setText("Iniciando fila...")
+        self.step_label.setText(
+            "Obtendo metadados, thumbnail, MP3 e cifras/tom/BPM no Chordify"
+            if download_mp3
+            else "Obtendo metadados, thumbnail e cifras/tom/BPM no Chordify"
+        )
+        self.progress_bar.setMaximum(max(total, 1))
+        self.progress_bar.setValue(0)
+        self.show()
+        self.raise_()
+
+    def update_status(self, status: dict[str, Any]) -> None:
+        total = max(int(status.get("total") or 1), 1)
+        completed = int(status.get("completed") or 0)
+        song_title = str(status.get("song_title") or "")
+        step_text = str(status.get("status") or "Processando...")
+        self.progress_bar.setMaximum(total)
+        self.progress_bar.setValue(min(completed, total))
+        self.title_label.setText(f"Processando músicas ({min(completed + 1, total)} de {total})")
+        if song_title:
+            self.song_label.setText(song_title)
+        self.step_label.setText(step_text)
+        self.raise_()
+
+
 class SearchPage(QWidget):
     song_downloaded = Signal()
 
@@ -887,42 +1040,119 @@ class SearchPage(QWidget):
         super().__init__()
         self.database = database
         self.results: list[dict[str, Any]] = []
+        self.selected_queue: dict[str, dict[str, Any]] = {}
+        self.result_checkboxes: dict[str, tuple[QFrame, QCheckBox]] = {}
         self.search_thread: QThread | None = None
         self.download_thread: QThread | None = None
         self.search_worker: SearchWorker | None = None
         self.download_worker: DownloadWorker | None = None
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Artista, música ou gênero")
+        set_search_icon(self.search_input)
         self.search_button = QPushButton("Buscar")
-        self.download_button = QPushButton("Adicionar músicas selecionadas")
-        self.download_mp3_switch = QCheckBox("Baixar também o MP3")
+        self.search_button.setStyleSheet(
+            "QPushButton { background-color: #00BFA5; color: #09090b; font-weight: 700; border: none; border-radius: 7px; padding: 8px 16px; }"
+            "QPushButton:hover { background-color: #14d4b8; }"
+            "QPushButton:disabled { background-color: #27272a; color: #71717a; }"
+        )
+        self.download_button = QPushButton("Baixar selecionadas (0)")
+        self.download_button.setStyleSheet(
+            "QPushButton { background-color: #00BFA5; color: #09090b; font-weight: 700; border: none; border-radius: 8px; padding: 10px 14px; }"
+            "QPushButton:hover { background-color: #14d4b8; }"
+            "QPushButton:disabled { background-color: #27272a; color: #71717a; }"
+        )
+        self.clear_queue_button = QPushButton("Limpar lista")
+        self.clear_queue_button.setStyleSheet(
+            "QPushButton { background: transparent; color: #a1a1aa; border: 1px solid #303238; border-radius: 7px; padding: 6px 10px; }"
+            "QPushButton:hover { color: #f8fafc; border-color: #71717a; }"
+        )
+        self.download_mp3_switch = QCheckBox("Baixar MP3")
         self.download_mp3_switch.setChecked(False)
-        self.download_mp3_switch.hide()
-        self.download_mp3_switch.setStyleSheet("QCheckBox { spacing: 10px; font-size: 13px; padding: 6px; } QCheckBox::indicator { width: 22px; height: 22px; } QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #71717a; border-radius: 5px; } QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #22c55e; border-radius: 5px; }")
+        self.download_mp3_switch.setStyleSheet(
+            "QCheckBox { spacing: 10px; font-size: 13px; padding: 6px; } "
+            "QCheckBox::indicator { width: 22px; height: 22px; } "
+            "QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #71717a; border-radius: 5px; } "
+            "QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #22c55e; border-radius: 5px; }"
+        )
         self.status_label = QLabel("Busque no YouTube; os dados do Chordify serão consultados ao adicionar.")
+        self.status_label.setWordWrap(True)
+
         self.cards = QVBoxLayout()
         self.cards.setAlignment(Qt.AlignmentFlag.AlignTop)
         content = QWidget()
         content.setLayout(self.cards)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setWidget(content)
+
+        # Painel esquerdo (busca + resultados)
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(8)
         top = QHBoxLayout()
         top.addWidget(self.search_input)
         top.addWidget(self.search_button)
-        actions = QHBoxLayout()
-        actions.addWidget(self.download_button)
-        actions.addWidget(self.download_mp3_switch)
-        actions.addWidget(self.status_label)
-        actions.addStretch()
+        left_layout.addLayout(top)
+        left_layout.addWidget(self.status_label)
+        left_layout.addWidget(scroll, 1)
+
+        # Sidebar direita (selecionadas)
+        sidebar = QFrame()
+        sidebar.setObjectName("SelectedSongsSidebar")
+        sidebar.setMinimumWidth(310)
+        sidebar.setMaximumWidth(380)
+        sidebar.setStyleSheet(
+            "QFrame#SelectedSongsSidebar { background: #16181d; border: 1px solid #2c2f38; border-radius: 10px; }"
+            "QFrame#SelectedSongsSidebar QLabel { background: transparent; border: none; }"
+        )
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(12, 12, 12, 12)
+        sidebar_layout.setSpacing(8)
+
+        sidebar_header = QHBoxLayout()
+        self.selected_title_label = QLabel("Selecionadas (0)")
+        self.selected_title_label.setStyleSheet("font-size: 14px; font-weight: 700; color: #f8fafc;")
+        sidebar_header.addWidget(self.selected_title_label)
+        sidebar_header.addStretch()
+        sidebar_header.addWidget(self.clear_queue_button)
+        sidebar_layout.addLayout(sidebar_header)
+
+        self.selected_cards_layout = QVBoxLayout()
+        self.selected_cards_layout.setSpacing(6)
+        self.selected_cards_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+        selected_content = QWidget()
+        selected_content.setStyleSheet("background: transparent;")
+        selected_content.setLayout(self.selected_cards_layout)
+        selected_scroll = QScrollArea()
+        selected_scroll.setWidgetResizable(True)
+        selected_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        selected_scroll.setWidget(selected_content)
+        sidebar_layout.addWidget(selected_scroll, 1)
+
+        sidebar_footer = QVBoxLayout()
+        sidebar_footer.setSpacing(6)
+        sidebar_footer.addWidget(self.download_mp3_switch)
+        sidebar_footer.addWidget(self.download_button)
+        sidebar_layout.addLayout(sidebar_footer)
+
+        # Layout principal dividido
+        split_layout = QHBoxLayout()
+        split_layout.setSpacing(12)
+        split_layout.addWidget(left_panel, 3)
+        split_layout.addWidget(sidebar, 1)
+
         layout = QVBoxLayout(self)
-        layout.addLayout(top)
-        layout.addLayout(actions)
-        layout.addWidget(scroll)
+        layout.addLayout(split_layout, 1)
+
         self.search_button.clicked.connect(self.search)
         self.search_input.returnPressed.connect(self.search)
         self.download_button.clicked.connect(self.download_selected)
+        self.clear_queue_button.clicked.connect(self.clear_selected_queue)
         self.download_button.setEnabled(False)
+        self.clear_queue_button.setEnabled(False)
+        self.update_selection_ui()
 
     def search(self) -> None:
         query = self.search_input.text().strip()
@@ -954,6 +1184,7 @@ class SearchPage(QWidget):
         self.status_label.setText(message)
 
     def clear_cards(self) -> None:
+        self.result_checkboxes.clear()
         while self.cards.count():
             item = self.cards.takeAt(0)
             if item.widget():
@@ -962,16 +1193,25 @@ class SearchPage(QWidget):
     def show_results(self, items: list[dict[str, Any]]) -> None:
         self.results = items
         for item in items:
+            video_id = str(item["id"])
             card = QFrame()
             card.setObjectName("SearchResultCard")
             card.setCursor(Qt.CursorShape.PointingHandCursor)
-            card.setStyleSheet("QFrame#SearchResultCard { background: #1c1c20; border: 1px solid #34343b; border-radius: 10px; } QFrame#SearchResultCard:hover { border: 1px solid #71717a; } QFrame#SearchResultCard[selected=\"true\"] { background: #202b28; border: 1px solid #22a06b; }")
+            card.setStyleSheet(
+                "QFrame#SearchResultCard { background: #1c1c20; border: 1px solid #34343b; border-radius: 10px; } "
+                "QFrame#SearchResultCard:hover { border: 1px solid #71717a; } "
+                "QFrame#SearchResultCard[selected=\"true\"] { background: #202b28; border: 1px solid #22a06b; }"
+            )
             row = QHBoxLayout(card)
             row.setContentsMargins(12, 10, 12, 10)
             checkbox = QCheckBox()
-            checkbox.setProperty("video_id", item["id"])
+            checkbox.setProperty("video_id", video_id)
             checkbox.setFixedSize(30, 34)
-            checkbox.setStyleSheet("QCheckBox { spacing: 0; } QCheckBox::indicator { width: 22px; height: 22px; } QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #a1a1aa; border-radius: 5px; } QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #4ade80; border-radius: 5px; }")
+            checkbox.setStyleSheet(
+                "QCheckBox { spacing: 0; } QCheckBox::indicator { width: 22px; height: 22px; } "
+                "QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #a1a1aa; border-radius: 5px; } "
+                "QCheckBox::indicator:checked { background: #16a34a; border: 2px solid #4ade80; border-radius: 5px; }"
+            )
             thumbnail = QLabel()
             thumbnail.setFixedSize(160, 90)
             thumbnail.setScaledContents(True)
@@ -981,35 +1221,130 @@ class SearchPage(QWidget):
                 image.raise_for_status()
                 pixmap = QPixmap()
                 pixmap.loadFromData(image.content)
-                if not pixmap.isNull(): thumbnail.setPixmap(pixmap)
+                if not pixmap.isNull():
+                    thumbnail.setPixmap(pixmap)
             except requests.RequestException:
                 thumbnail.setPixmap(build_default_thumbnail(item.get("title", ""), 160, 90))
             text = QVBoxLayout()
-            title = QLabel(item.get("title", "Sem título")); title.setWordWrap(True)
+            title = QLabel(item.get("title", "Sem título"))
+            title.setWordWrap(True)
             title.setStyleSheet("font-size: 13px; font-weight: 600; color: #fafafa;")
             channel = QLabel(f"{item.get('channel', 'Canal desconhecido')} · {self.format_duration(item.get('duration'))}")
             channel.setStyleSheet("color: #a1a1aa;")
             url_label = QLabel("YouTube · será consultado no Chordify ao adicionar")
             url_label.setStyleSheet("color: #71717a; font-size: 10px;")
-            text.addWidget(title); text.addWidget(channel); text.addStretch(); text.addWidget(url_label)
-            row.addWidget(checkbox); row.addWidget(thumbnail); row.addLayout(text, 1)
-            checkbox.stateChanged.connect(lambda _state, c=card, cb=checkbox: c.setProperty("selected", cb.isChecked()))
-            checkbox.toggled.connect(self.update_selection_ui)
+            text.addWidget(title)
+            text.addWidget(channel)
+            text.addStretch()
+            text.addWidget(url_label)
+            row.addWidget(checkbox)
+            row.addWidget(thumbnail)
+            row.addLayout(text, 1)
+
+            is_already_selected = video_id in self.selected_queue
+            checkbox.setChecked(is_already_selected)
+            card.setProperty("selected", is_already_selected)
+            self.result_checkboxes[video_id] = (card, checkbox)
+            checkbox.toggled.connect(
+                lambda checked, vid=video_id, payload=item, c=card: self._on_result_toggled(vid, payload, checked, c)
+            )
+
             def toggle_card(event, cb=checkbox, selected_card=card):
                 if event.button() == Qt.MouseButton.LeftButton:
                     cb.setChecked(not cb.isChecked())
                     selected_card.setProperty("selected", cb.isChecked())
-                    selected_card.style().unpolish(selected_card); selected_card.style().polish(selected_card)
+                    selected_card.style().unpolish(selected_card)
+                    selected_card.style().polish(selected_card)
+
             card.mousePressEvent = toggle_card
             self.cards.addWidget(card)
-        self.download_button.setEnabled(False)
-        self.download_mp3_switch.hide()
+        self.update_selection_ui()
         self.status_label.setText(f"{len(items)} resultados encontrados. Clique na linha ou na caixa para selecionar.")
 
+    def _on_result_toggled(self, video_id: str, item: dict[str, Any], checked: bool, card: QFrame) -> None:
+        card.setProperty("selected", checked)
+        card.style().unpolish(card)
+        card.style().polish(card)
+        if checked:
+            self.selected_queue[video_id] = dict(item)
+        else:
+            self.selected_queue.pop(video_id, None)
+        self._rebuild_selected_sidebar()
+        self.update_selection_ui()
+
+    def remove_from_queue(self, video_id: str) -> None:
+        self.selected_queue.pop(video_id, None)
+        pair = self.result_checkboxes.get(video_id)
+        if pair:
+            card, checkbox = pair
+            checkbox.blockSignals(True)
+            checkbox.setChecked(False)
+            checkbox.blockSignals(False)
+            card.setProperty("selected", False)
+            card.style().unpolish(card)
+            card.style().polish(card)
+        self._rebuild_selected_sidebar()
+        self.update_selection_ui()
+
+    def clear_selected_queue(self) -> None:
+        self.selected_queue.clear()
+        for card, checkbox in self.result_checkboxes.values():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(False)
+            checkbox.blockSignals(False)
+            card.setProperty("selected", False)
+            card.style().unpolish(card)
+            card.style().polish(card)
+        self._rebuild_selected_sidebar()
+        self.update_selection_ui()
+
+    def _rebuild_selected_sidebar(self) -> None:
+        while self.selected_cards_layout.count():
+            item = self.selected_cards_layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        if not self.selected_queue:
+            empty = QLabel("Busque e clique nas músicas para montar a fila de diferentes artistas.")
+            empty.setStyleSheet("color: #71717a; font-size: 12px; padding: 12px 4px;")
+            empty.setWordWrap(True)
+            self.selected_cards_layout.addWidget(empty)
+            return
+        for video_id, item in self.selected_queue.items():
+            row_card = QFrame()
+            row_card.setStyleSheet(
+                "QFrame { background: #20232b; border: 1px solid #323642; border-radius: 8px; } "
+                "QLabel { background: transparent; border: none; }"
+            )
+            hbox = QHBoxLayout(row_card)
+            hbox.setContentsMargins(8, 6, 8, 6)
+            hbox.setSpacing(8)
+            info = QVBoxLayout()
+            info.setSpacing(2)
+            title_lbl = QLabel(str(item.get("title") or "Sem título"))
+            title_lbl.setStyleSheet("color: #f4f4f5; font-size: 12px; font-weight: 600;")
+            title_lbl.setWordWrap(True)
+            artist_lbl = QLabel(str(item.get("channel") or "Canal desconhecido"))
+            artist_lbl.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+            info.addWidget(title_lbl)
+            info.addWidget(artist_lbl)
+            remove_btn = QPushButton("✕")
+            remove_btn.setFixedSize(26, 26)
+            remove_btn.setStyleSheet(
+                "QPushButton { background: #2c303a; color: #e4e4e7; border: none; border-radius: 6px; padding: 0; font-weight: bold; } "
+                "QPushButton:hover { background: #dc2626; color: #ffffff; }"
+            )
+            remove_btn.clicked.connect(lambda _checked=False, vid=video_id: self.remove_from_queue(vid))
+            hbox.addLayout(info, 1)
+            hbox.addWidget(remove_btn)
+            self.selected_cards_layout.addWidget(row_card)
+
     def update_selection_ui(self, *_: object) -> None:
-        has_selection = bool(self.selected_items())
-        self.download_mp3_switch.setVisible(has_selection)
+        count = len(self.selected_queue)
+        has_selection = count > 0
+        self.selected_title_label.setText(f"Selecionadas ({count})")
+        self.download_button.setText(f"Baixar selecionadas ({count})")
         self.download_button.setEnabled(has_selection)
+        self.clear_queue_button.setEnabled(has_selection)
 
     @staticmethod
     def format_duration(seconds: Any) -> str:
@@ -1018,12 +1353,7 @@ class SearchPage(QWidget):
         return f"{int(seconds) // 60}:{int(seconds) % 60:02d}"
 
     def selected_items(self) -> list[dict[str, Any]]:
-        selected_ids = set()
-        for index in range(self.cards.count()):
-            checkbox = self.cards.itemAt(index).widget().findChild(QCheckBox)
-            if checkbox and checkbox.isChecked():
-                selected_ids.add(checkbox.property("video_id"))
-        return [item for item in self.results if item["id"] in selected_ids]
+        return list(self.selected_queue.values())
 
     def download_selected(self) -> None:
         selected = self.selected_items()
@@ -1036,8 +1366,16 @@ class SearchPage(QWidget):
             self.status_label.setText(str(exc))
             return
         self.download_button.setEnabled(False)
+        self.clear_queue_button.setEnabled(False)
+        self.search_button.setEnabled(False)
         wants_mp3 = self.download_mp3_switch.isChecked()
-        self.status_label.setText("Processando YouTube e consultando Chordify..." + (" O MP3 também será baixado." if wants_mp3 else " Sem baixar MP3."))
+        overlay = self.window().findChild(BatchProcessingOverlay)
+        if overlay:
+            overlay.start_batch(len(items), wants_mp3)
+        self.status_label.setText(
+            "Processando YouTube e consultando Chordify..."
+            + (" O MP3 também será baixado." if wants_mp3 else " Sem baixar MP3.")
+        )
         self.download_thread = QThread()
         self.download_worker = DownloadWorker(items, download_mp3=wants_mp3)
         self.download_worker.moveToThread(self.download_thread)
@@ -1050,11 +1388,18 @@ class SearchPage(QWidget):
         self.download_thread.start()
 
     def download_progress(self, status: dict[str, Any]) -> None:
+        overlay = self.window().findChild(BatchProcessingOverlay)
+        if overlay:
+            overlay.update_status(status)
         self.status_label.setText(
             f"{status['status']} — {status.get('completed', 0)}/{status.get('total', 0)}"
         )
 
     def finish_download(self, *_: object) -> None:
+        overlay = self.window().findChild(BatchProcessingOverlay)
+        if overlay:
+            overlay.hide()
+        self.search_button.setEnabled(True)
         self.download_button.setEnabled(True)
         if self.download_thread:
             self.download_thread.quit()
@@ -1063,6 +1408,7 @@ class SearchPage(QWidget):
             self.download_worker = None
 
     def download_failed(self, message: str) -> None:
+        self.update_selection_ui()
         self.status_label.setText(f"Falha: {message}")
 
     def download_finished(self, result: dict[str, Any]) -> None:
@@ -1093,8 +1439,8 @@ class SearchPage(QWidget):
         if audio_errors:
             summary += " Houve falha no MP3 de uma ou mais músicas; os dados do YouTube/Chordify foram mantidos."
         self.status_label.setText(summary)
+        self.clear_selected_queue()
         self.song_downloaded.emit()
-
 
 class WaveformWidget(QWidget):
     position_clicked = Signal(int)
@@ -1344,10 +1690,12 @@ class SongLibraryCard(QFrame):
         # <--- ADICIONADO: Checkbox de seleção
         self.checkbox = QCheckBox()
         self.checkbox.setFixedSize(24, 24)
+        _check = ensure_check_icon()
         self.checkbox.setStyleSheet(
             "QCheckBox { spacing: 0; } QCheckBox::indicator { width: 20px; height: 20px; } "
             "QCheckBox::indicator:unchecked { background: #27272a; border: 2px solid #a1a1aa; border-radius: 4px; } "
-            "QCheckBox::indicator:checked { background: #10b981; border: 2px solid #34d399; border-radius: 4px; }"
+            "QCheckBox::indicator:checked { background: #10b981; border: 2px solid #34d399; border-radius: 4px; "
+            f"image: url({_check}); }}"
         )
         self.checkbox.toggled.connect(self._on_checked)
 
@@ -1379,10 +1727,12 @@ class SongLibraryCard(QFrame):
             "color: #fafafa; font-size: 10px; font-weight: bold; padding: 2px 8px; border-radius: 9px;"
         )
 
-        menu_button = QPushButton("•••")
-        menu_button.setFixedSize(32, 24)
+        menu_button = QPushButton()
+        menu_button.setIcon(make_icon("dots", "#d4d4d8", 18))
+        menu_button.setFixedSize(32, 26)
+        menu_button.setToolTip("Ações")
         menu_button.setStyleSheet(
-            "QPushButton { background: transparent; color: #d4d4d8; border: none; font-weight: bold; }"
+            "QPushButton { background: transparent; border: none; }"
             "QPushButton:hover { background: #27272a; border-radius: 4px; }"
         )
         menu = QMenu(menu_button)
@@ -1470,38 +1820,38 @@ class LibraryPage(QWidget):
         self.folder_button.setEnabled(False)
         self.table.doubleClicked.connect(lambda index: self.song_selected.emit(self.model.rows[index.row()]["id"]))
         self.table.selectionModel().selectionChanged.connect(self.update_remove_button)
-        self.import_button = QPushButton("Importar MP3")
+        
+        self.import_button = icon_button("upload", "Importar MP3", "Importar arquivos MP3")
         self.import_button.clicked.connect(self.import_mp3)
-        self.redownload_button = QPushButton("Baixar novamente")
+        self.redownload_button = icon_button("download", "Baixar novamente", "Baixar novamente")
         self.redownload_button.clicked.connect(self.redownload_selected)
         self.redownload_button.setEnabled(False)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
-        self.refresh_button = QPushButton("Atualizar")
+        self.refresh_button = icon_button("refresh", "Atualizar", "Recarregar biblioteca")
         self.refresh_button.clicked.connect(self.reload)
-        self.create_button = QPushButton("+ Criar música")
+
+        self.create_button = icon_button("plus", "Criar música", "Adicionar nova música")
         self.create_button.setStyleSheet(
             "background-color: #10b981; color: #09090b; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
         )
         self.create_button.clicked.connect(self.create_song)
-
-        # <--- ADICIONADOS: Botões de seleção em lote
-        self.select_all_button = QPushButton("Marcar todos")
+        self.select_all_button = icon_button("check", "Marcar todos", "Selecionar/desselecionar todos")
         self.select_all_button.clicked.connect(self.select_all_cards)
-        
-        self.remove_selected_button = QPushButton("Remover selecionados")
+        self.remove_selected_button = icon_button("trash", "Remover selecionados", "Remover músicas marcadas")
         self.remove_selected_button.setStyleSheet(
             "background-color: #dc2626; color: white; font-weight: bold; padding: 6px 12px; border-radius: 6px;"
         )
         self.remove_selected_button.clicked.connect(self.remove_selected_songs)
         self.remove_selected_button.setEnabled(False)
         
-        self.selected_song_ids = set()  # <--- ADICIONADO
+        self._selected_card_ids = set()  # renomeado: não colide com o método selected_song_ids()
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Buscar na biblioteca...")
         self.search_input.textChanged.connect(self.render_cards)
-        self.sync_button = QPushButton("Sincronizar tablet")
+        set_search_icon(self.search_input)
+        self.sync_button = icon_button("tablet", "Sincronizar tablet", "Sincronizar com o tablet")
         self.sync_button.clicked.connect(self.sync_requested.emit)
         buttons = QHBoxLayout()
         buttons.addWidget(self.create_button)
@@ -1719,7 +2069,7 @@ class LibraryPage(QWidget):
                 widget.deleteLater()
 
         # Limpa seleções ao filtrar/buscar
-        self.selected_song_ids.clear()
+        self._selected_card_ids.clear()
         self.remove_selected_button.setEnabled(False)
 
         query = self.search_input.text().strip().casefold()
@@ -1769,10 +2119,10 @@ class LibraryPage(QWidget):
 
     def _on_card_selection_changed(self, song_id: int, is_selected: bool) -> None:
         if is_selected:
-            self.selected_song_ids.add(song_id)
+            self._selected_card_ids.add(song_id)
         else:
-            self.selected_song_ids.discard(song_id)
-        self.remove_selected_button.setEnabled(len(self.selected_song_ids) > 0)
+            self._selected_card_ids.discard(song_id)
+        self.remove_selected_button.setEnabled(len(self._selected_card_ids) > 0)
 
     def select_all_cards(self) -> None:
         # Verifica se todos os cards visíveis já estão selecionados
@@ -1791,10 +2141,10 @@ class LibraryPage(QWidget):
                 widget.checkbox.setChecked(not all_selected)
 
     def remove_selected_songs(self) -> None:
-        if not self.selected_song_ids:
+        if not self._selected_card_ids:
             return
+        count = len(self._selected_card_ids)
 
-        count = len(self.selected_song_ids)
         answer = QMessageBox.question(
             self,
             "Remover músicas",
@@ -1808,7 +2158,7 @@ class LibraryPage(QWidget):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        ids_to_delete = list(self.selected_song_ids)
+        ids_to_delete = list(self._selected_card_ids)
         deleted_count = 0
         failed_files = []
 
@@ -1838,7 +2188,7 @@ class LibraryPage(QWidget):
                 failed_files.append(f"{song['title']} (Banco): {e}")
 
         # Limpa o estado
-        self.selected_song_ids.clear()
+        self._selected_card_ids.clear()
         self.remove_selected_button.setEnabled(False)
         self.songs_removed.emit(ids_to_delete)
         self.reload()
@@ -2095,19 +2445,22 @@ class SongEditorPage(QWidget):
         self.player.setAudioOutput(self.audio_output)
         self.waveform = WaveformWidget()
         self.song_label = QLabel("Nenhuma música selecionada")
-        self.play_button = QPushButton("Play")
-        self.pause_button = QPushButton("Pause")
-        self.stop_button = QPushButton("Stop")
-        self.back_button = QPushButton("-5s")
-        self.forward_button = QPushButton("+5s")
-        self.add_marker_button = QPushButton("Adicionar seção no cursor")
-        self.prompt_ai_button = QPushButton("✨ Prompt de Seções (IA)")
+
+        self.play_button = icon_button("play", "Play", "Reproduzir")
+        self.pause_button = icon_button("pause", "Pause", "Pausar")
+        self.stop_button = icon_button("stop", "Stop", "Parar")
+        self.back_button = icon_button("chevron-left", "-5s", "Voltar 5s")
+        self.forward_button = icon_button("chevron-right", "+5s", "Avançar 5s")
+
+        self.add_marker_button = icon_button("plus", "Adicionar seção no cursor", "Adicionar seção (M)")
+        self.prompt_ai_button = icon_button("sparkles", "Prompt de Seções (IA)", "Gerar prompt para IA", "#ffffff", 16)
         self.prompt_ai_button.setStyleSheet(
             "background-color: #6366f1; color: #ffffff; font-weight: bold; padding: 8px 12px; border-radius: 6px;"
         )
         self.prompt_ai_button.clicked.connect(self.show_ai_prompt_modal)
-        self.chordify_button = QPushButton("Buscar BPM, tom e cifras")
-        self.chordify_login_button = QPushButton("Abrir login do Chordify")
+        self.chordify_button = icon_button("music", "Buscar BPM, tom e cifras", "Consultar Chordify")
+        self.chordify_login_button = icon_button("link", "Abrir login do Chordify", "Login Chordify")
+
         self.bpm_input = QLineEdit()
         self.bpm_input.setPlaceholderText("BPM")
         self.bpm_input.setMaximumWidth(120)
@@ -2117,9 +2470,11 @@ class SongEditorPage(QWidget):
         self.original_key_input = QLineEdit()
         self.original_key_input.setPlaceholderText("Original")
         self.original_key_input.setMaximumWidth(150)
-        self.save_metadata_button = QPushButton("Salvar BPM e tom")
-        self.export_markers_button = QPushButton("📤 Exportar marcadores")
-        self.import_markers_button = QPushButton("📥 Importar marcadores (JSON)")
+
+        self.save_metadata_button = icon_button("save", "Salvar BPM e tom", "Salvar metadados")
+        self.export_markers_button = icon_button("upload", "Exportar marcadores", "Exportar JSON")
+        self.import_markers_button = icon_button("download", "Importar marcadores (JSON)", "Importar JSON")
+        
         self.metadata_label = QLabel("BPM: — | Tom: —")
         self.position = QSlider(Qt.Orientation.Horizontal)
         self.markers = QTableWidget(0, 3)
@@ -2685,9 +3040,10 @@ class SetlistCard(QFrame):
 
         # Indicador de sincronização
         if is_synced:
-            sync_icon = QLabel("📱")
+            sync_icon = QLabel()
+            sync_icon.setPixmap(make_icon("tablet", "#00BFA5", 16).pixmap(16, 16))
             sync_icon.setToolTip("Sincronizada com o tablet")
-            sync_icon.setStyleSheet("font-size: 14px; border: none; background: transparent;")
+            sync_icon.setStyleSheet("border: none; background: transparent;")
             layout.addWidget(sync_icon)
 
         # Botões compactos (sempre visíveis)
@@ -2695,22 +3051,24 @@ class SetlistCard(QFrame):
         btn_layout.setSpacing(6)
         btn_layout.setContentsMargins(0, 0, 0, 0)
 
-        rename_btn = QPushButton("✏️")
-        rename_btn.setFixedSize(28, 28)
+        rename_btn = QPushButton()
+        rename_btn.setIcon(make_icon("pencil", "#f8fafc", 16))
+        rename_btn.setFixedSize(30, 30)
         rename_btn.setToolTip("Renomear setlist")
         rename_btn.setStyleSheet(
-            "QPushButton { background: #334155; color: #f8fafc; border: none; border-radius: 6px; font-size: 14px; }"
-            "QPushButton:hover { background: #00BFA5; color: #0f172a; }"
+            "QPushButton { background: #334155; border: none; border-radius: 6px; }"
+            "QPushButton:hover { background: #00BFA5; }"
         )
         rename_btn.clicked.connect(lambda: self.rename_requested.emit(self.setlist_id))
         btn_layout.addWidget(rename_btn)
 
-        delete_btn = QPushButton("🗑️")
-        delete_btn.setFixedSize(28, 28)
+        delete_btn = QPushButton()
+        delete_btn.setIcon(make_icon("trash", "#f8fafc", 16))
+        delete_btn.setFixedSize(30, 30)
         delete_btn.setToolTip("Excluir setlist")
         delete_btn.setStyleSheet(
-            "QPushButton { background: #334155; color: #f8fafc; border: none; border-radius: 6px; font-size: 14px; }"
-            "QPushButton:hover { background: #ef4444; color: white; }"
+            "QPushButton { background: #334155; border: none; border-radius: 6px; }"
+            "QPushButton:hover { background: #ef4444; }"
         )
         delete_btn.clicked.connect(lambda: self.delete_requested.emit(self.setlist_id))
         btn_layout.addWidget(delete_btn)
@@ -2824,9 +3182,9 @@ class SetlistSongCard(QFrame):
         number.setFixedSize(28, 28)
         number_layout.addWidget(number)
 
-        drag_handle = QLabel("⋮⋮")
+        drag_handle = QLabel()
+        drag_handle.setPixmap(make_icon("grip", "#64748b", 14).pixmap(14, 14))
         drag_handle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        drag_handle.setStyleSheet("color: #64748b; font-size: 14px;")
         drag_handle.setCursor(Qt.CursorShape.OpenHandCursor)
         number_layout.addWidget(drag_handle)
 
@@ -2876,19 +3234,15 @@ class SetlistSongCard(QFrame):
         btn_layout = QVBoxLayout()
         btn_layout.setSpacing(4)
 
-        for label, signal, tooltip in [
-            ("▲", self.move_up, "Subir"),
-            ("▼", self.move_down, "Descer"),
-            ("✕", self.remove, "Remover"),
+        for icon_name, signal, tooltip, color in [
+            ("chevron-up", self.move_up, "Subir", "#94a3b8"),
+            ("chevron-down", self.move_down, "Descer", "#94a3b8"),
+            ("x", self.remove, "Remover", "#ef4444"),
         ]:
-            btn = QPushButton(label)
-            btn.setFixedSize(26, 24)
-            color = "#ef4444" if label == "✕" else "#94a3b8"
-            hover = "#ef4444" if label == "✕" else "#00BFA5"
-            btn.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {color}; border: none; font-size: 12px; }}"
-                f"QPushButton:hover {{ color: {hover}; }}"
-            )
+            btn = QPushButton()
+            btn.setIcon(make_icon(icon_name, color, 14))
+            btn.setFixedSize(28, 24)
+            btn.setStyleSheet("QPushButton { background: transparent; border: none; }")
             btn.setToolTip(tooltip)
             btn.clicked.connect(lambda checked, s=signal: s.emit(self.song_id))
             btn_layout.addWidget(btn)
@@ -2910,7 +3264,7 @@ class SetlistPage(QWidget):
         self.setlist_header = QHBoxLayout()
         self.setlist_header.addWidget(QLabel("<b>Setlists</b>"))
         self.setlist_header.addStretch()
-        self.new_setlist_btn = QPushButton("+ Novo")
+        self.new_setlist_btn = icon_button("plus", "Novo", "Criar nova setlist", "#0f172a", 16)
         self.new_setlist_btn.setStyleSheet(
             "QPushButton { background: #00BFA5; color: #0f172a; border: none; "
             "border-radius: 6px; padding: 6px 12px; font-weight: bold; }"
@@ -2943,6 +3297,7 @@ class SetlistPage(QWidget):
             "padding: 6px 10px; color: #f8fafc; }"
         )
         self.search_input.textChanged.connect(self._on_search_changed)
+        set_search_icon(self.search_input)
 
         self.filter_bar = QHBoxLayout()
         self.filter_bar.setSpacing(6)
@@ -2976,7 +3331,7 @@ class SetlistPage(QWidget):
         self.order_header = QLabel("<b>Ordem do Repertório</b>")
         self.order_summary = QLabel("—")
         self.order_summary.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        self.open_live_btn = QPushButton("▶ Abrir no Ao Vivo")
+        self.open_live_btn = icon_button("play", "Abrir no Ao Vivo", "Abrir na aba Ao Vivo", "#0f172a", 16)
         self.open_live_btn.setStyleSheet(
             "QPushButton { background: #00BFA5; color: #0f172a; border: none; "
             "border-radius: 6px; padding: 8px 14px; font-weight: bold; }"
@@ -2995,7 +3350,7 @@ class SetlistPage(QWidget):
         self.order_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.order_scroll_area.setWidget(self.order_container)
 
-        self.history_link = QPushButton("📜 Histórico de execuções")
+        self.history_link = icon_button("clock", "Histórico de execuções", "Ver histórico", "#64748b", 14)
         self.history_link.setStyleSheet(
             "QPushButton { background: transparent; color: #64748b; border: none; "
             "text-align: left; padding: 4px; font-size: 11px; }"
@@ -3366,6 +3721,8 @@ class MainWindow(QMainWindow):
         self.centralWidget().setMinimumSize(1024, 600)
         self.live.countdown_overlay.setParent(self)
         self.live.countdown_overlay.setGeometry(self.rect())
+        self.batch_overlay = BatchProcessingOverlay(self)
+        self.batch_overlay.setGeometry(self.rect())
         # Abre o perfil dedicado para autenticação do Chordify ao iniciar.
         QTimer.singleShot(1200, self.open_chordify_login_on_startup)
 
@@ -3433,6 +3790,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self.live.countdown_overlay.setGeometry(self.rect())
+        self.batch_overlay.setGeometry(self.rect())
 
     def minimumSizeHint(self) -> QSize:
         return QSize(0, 0)
