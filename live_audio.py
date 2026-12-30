@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QElapsedTimer, QObject, QTimer, QUrl, Signal
+from PySide6.QtCore import QElapsedTimer, QObject, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 try:
@@ -22,6 +22,9 @@ CHANNELS = (
     ("fx", "FX"),
 )
 PAD_CHANNELS = ("shimmer", "guitar", "custom")
+RAMP_CHANNELS = (*PAD_CHANNELS, "loop", "fx")  # o click continua como guia
+PAD_FADE_MS = 3000
+RAMP_MS = 4000
 DEFAULT_VOLUMES = {"click": 80, "shimmer": 70, "guitar": 65, "custom": 60, "loop": 75, "fx": 60}
 DEFAULT_MUTED = ("click", "loop", "fx")
 PAD_NAMES = ("c", "csus", "d", "dsus", "e", "f", "fsus", "g", "gsus", "a", "asus", "b")
@@ -35,6 +38,7 @@ class MixerState:
         self.muted = set(DEFAULT_MUTED)
         self.solo: set[str] = set()
         self.visible = {channel for channel, _ in CHANNELS}
+        self.ramp = 1.0  # 1 = volume normal, 0 = rampa concluída
 
     def set_visible(self, channel: str, visible: bool) -> None:
         (self.visible.add if visible else self.visible.discard)(channel)
@@ -43,7 +47,8 @@ class MixerState:
         soloed = self.solo & self.visible
         if channel not in self.visible or channel in self.muted or (soloed and channel not in soloed):
             return 0.0
-        return self.volume[channel] / 100
+        ramp = self.ramp if channel in RAMP_CHANNELS else 1.0
+        return self.volume[channel] / 100 * ramp
 
 
 def pad_file(layer: str, musical_key: str) -> Path | None:
@@ -77,6 +82,26 @@ class LoopingPlayer(QObject):
         self.player.setAudioOutput(self.output)
         self.player.setLoops(QMediaPlayer.Loops.Infinite)
         self.path: Path | None = None
+        self.level = 0.0
+        self.envelope = 1.0
+        self.fade: QVariantAnimation | None = None
+
+    def set_level(self, level: float) -> None:
+        self.level = level
+        self.output.setVolume(level * self.envelope)
+
+    def fade_out(self, duration_ms: int, done) -> None:
+        self.fade = QVariantAnimation(self)
+        self.fade.setStartValue(float(self.envelope))
+        self.fade.setEndValue(0.0)
+        self.fade.setDuration(duration_ms)
+        self.fade.valueChanged.connect(self._set_envelope)
+        self.fade.finished.connect(done)
+        self.fade.start()
+
+    def _set_envelope(self, value: float) -> None:
+        self.envelope = value
+        self.output.setVolume(self.level * value)
 
     def load(self, path: Path | None) -> None:
         if path == self.path:

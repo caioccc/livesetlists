@@ -1,9 +1,9 @@
 """Componentes visuais da tela Ao vivo."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget
 
 try:
     from .common import format_time, section_color
@@ -58,6 +58,31 @@ def button(text: str, name: str = "key", tooltip: str = "", checkable: bool = Fa
     return widget
 
 
+class ToggleSwitch(QCheckBox):
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def sizeHint(self) -> QSize:
+        return QSize(46 + self.fontMetrics().horizontalAdvance(self.text()) + 8, 26)
+
+    def hitButton(self, position) -> bool:
+        return self.rect().contains(position)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        top = (self.height() - 20) // 2
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(ACCENT if self.isChecked() else "#454d59"))
+        painter.drawRoundedRect(0, top, 38, 20, 10, 10)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(20 if self.isChecked() else 2, top + 2, 16, 16)
+        painter.setPen(QColor("#f4f4f5"))
+        painter.drawText(self.rect().adjusted(46, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter, self.text())
+
+
 class ChannelStrip(QFrame):
     volume_changed = Signal(str, int)
     mute_changed = Signal(str, bool)
@@ -96,8 +121,13 @@ class ChannelStrip(QFrame):
         self.solo.toggled.connect(lambda on: self.solo_changed.emit(channel, on))
 
     def _on_volume(self, value: int) -> None:
-        self.status.setText(f"{value}%")
+        self.show_level(1.0)
         self.volume_changed.emit(self.channel, value)
+
+    def show_level(self, ramp: float) -> None:
+        """Mostra o volume efetivo durante a rampa sem mexer no ajuste do fader."""
+        if self.fader.isEnabled():
+            self.status.setText(f"{round(self.fader.value() * ramp)}%")
 
     def set_missing(self, missing: bool, reason: str = "") -> None:
         self.fader.setEnabled(not missing)
@@ -169,6 +199,7 @@ class Timeline(QWidget):
 
 class SongTile(QWidget):
     clicked = Signal(int)
+    double_clicked = Signal(int)
 
     def __init__(self, index: int, title: str, details: str, meta: str, image: QPixmap | None) -> None:
         super().__init__()
@@ -184,7 +215,12 @@ class SongTile(QWidget):
             self.update()
 
     def mousePressEvent(self, event) -> None:
-        self.clicked.emit(self.index)
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.index)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit(self.index)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

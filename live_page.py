@@ -8,30 +8,34 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, QVariantAnimation, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtMultimedia import QSoundEffect
+from PySide6.QtMultimedia import QMediaPlayer, QSoundEffect
 from PySide6.QtWidgets import QComboBox, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 
 try:
     from . import loops
     from .common import (
-        format_time, key_delta, local_ip_address, metronome_click_path, section_color,
+        format_time, local_ip_address, metronome_click_path, section_color,
         song_thumbnail_pixmap, transpose_chord,
     )
-    from .live_audio import CHANNELS, PAD_CHANNELS, LoopingPlayer, MixerState, Transport, pad_file
+    from .live_audio import (
+        CHANNELS, PAD_CHANNELS, PAD_FADE_MS, RAMP_CHANNELS, RAMP_MS, LoopingPlayer, MixerState, Transport, pad_file,
+    )
     from .live_widgets import (
-        ACCENT, LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, button, label,
+        LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, ToggleSwitch, button, label,
     )
 except ImportError:
     import loops
     from common import (
-        format_time, key_delta, local_ip_address, metronome_click_path, section_color,
+        format_time, local_ip_address, metronome_click_path, section_color,
         song_thumbnail_pixmap, transpose_chord,
     )
-    from live_audio import CHANNELS, PAD_CHANNELS, LoopingPlayer, MixerState, Transport, pad_file
+    from live_audio import (
+        CHANNELS, PAD_CHANNELS, PAD_FADE_MS, RAMP_CHANNELS, RAMP_MS, LoopingPlayer, MixerState, Transport, pad_file,
+    )
     from live_widgets import (
-        ACCENT, LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, button, label,
+        LIVE_STYLE, ChannelStrip, CountdownOverlay, SongTile, Timeline, ToggleSwitch, button, label,
     )
 
 
@@ -122,11 +126,9 @@ class LivePage(QWidget):
         self.current_index = -1
         self.song: Any = None
         self.current_sections: list[Any] = []
-        self.current_chords: list[Any] = []
         self.signature: tuple = ()
         self.active_section_index = 0
         self.transpose_steps = 0
-        self.song_key_delta = 0
         self.custom_key = ""
         self.live_bpm: float | None = None
         self.loop_section = False
@@ -145,6 +147,10 @@ class LivePage(QWidget):
         self.mixer = MixerState()
         self.transport = Transport(self)
         self.pads = {layer: LoopingPlayer(self) for layer in PAD_CHANNELS}
+        self.releasing: list[tuple[str, LoopingPlayer]] = []  # pads em fade-out
+        self.pads_on = False
+        self.ramp_animation = QVariantAnimation(self)
+        self.ramp_animation.valueChanged.connect(self.set_ramp_level)
         self.loop_player = LoopingPlayer(self)
         self.click_sounds = []
         for _ in range(4):
@@ -259,15 +265,7 @@ class LivePage(QWidget):
         middle.addWidget(mixer_panel, 5)
 
         timeline_panel, timeline_layout = self._panel()
-        chords = QHBoxLayout()
-        chords.addWidget(label("LINHA DO TEMPO", "heading"))
-        chords.addStretch()
-        self.chord_label = label()
-        self.chord_label.setStyleSheet(f"font-size: 24px; font-weight: 800; color: {ACCENT};")
-        self.next_chords_label = label("", "muted")
-        chords.addWidget(self.chord_label)
-        chords.addWidget(self.next_chords_label)
-        timeline_layout.addLayout(chords)
+        timeline_layout.addWidget(label("LINHA DO TEMPO", "heading"))
         self.timeline = Timeline()
         timeline_layout.addWidget(self.timeline)
 
@@ -307,6 +305,16 @@ class LivePage(QWidget):
                 control.setCheckable(True)
                 self.play_button = control
         controls.addStretch()
+        self.ramp_button = button(
+            "Rampa", tooltip="Baixar instrumentos até zero (R). Clique de novo para voltar.", checkable=True
+        )
+        self.ramp_button.toggled.connect(self.set_ramp)
+        controls.addWidget(self.ramp_button)
+        self.countin_switch = ToggleSwitch("Contagem")
+        self.countin_switch.setToolTip("Contar 1-2-3-4 depois do Play")
+        self.countin_switch.setChecked(bool(loops.load_setting("live_count_in", False)))
+        self.countin_switch.toggled.connect(lambda on: loops.save_setting("live_count_in", on))
+        controls.addWidget(self.countin_switch)
         loop_button = button("Loop seção", tooltip="Repetir a seção atual", checkable=True)
         loop_button.toggled.connect(self.set_loop_section)
         controls.addWidget(loop_button)
@@ -329,6 +337,7 @@ class LivePage(QWidget):
             (Qt.Key.Key_Right, lambda: self.navigate_song_on_double_press(1)),
             (Qt.Key.Key_C, lambda: self.strips["click"].mute.toggle()),
             (Qt.Key.Key_P, self.toggle_pads_mute),
+            (Qt.Key.Key_R, lambda: self.ramp_button.toggle()),
         ):
             QShortcut(QKeySequence(key), self).activated.connect(slot)
 
@@ -354,9 +363,63 @@ class LivePage(QWidget):
         for sound in self.click_sounds:
             sound.setVolume(self.mixer.gain("click"))
         for channel, pad in self.pads.items():
-            pad.output.setVolume(self.mixer.gain(channel))
-        self.loop_player.output.setVolume(self.mixer.gain("loop"))
+            pad.set_level(self.mixer.gain(channel))
+        for channel, pad in self.releasing:
+            pad.set_level(self.mixer.gain(channel))
+        self.loop_player.set_level(self.mixer.gain("loop"))
         self.transport.output.setVolume(self.mixer.gain("fx"))
+
+    # ---------- pads e rampa ----------
+    def play_pads(self) -> None:
+        self.pads_on = True
+        for pad in self.pads.values():
+            pad.play()
+
+    def release_pads(self) -> None:
+        """Fade-out dos pads em execução; players novos ficam prontos, em silêncio."""
+        self.pads_on = False
+        for layer, pad in list(self.pads.items()):
+            if pad.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                continue
+            fresh = LoopingPlayer(self)
+            fresh.load(pad.path)
+            fresh.set_level(self.mixer.gain(layer))
+            self.pads[layer] = fresh
+            entry = (layer, pad)
+            self.releasing.append(entry)
+            pad.fade_out(PAD_FADE_MS, lambda item=entry: self.discard_pad(item))
+
+    def discard_pad(self, entry: tuple[str, LoopingPlayer]) -> None:
+        if entry in self.releasing:
+            self.releasing.remove(entry)
+            entry[1].player.stop()
+            entry[1].deleteLater()
+
+    def set_ramp(self, down: bool) -> None:
+        self.ramp_animation.stop()
+        start, end = self.mixer.ramp, 0.0 if down else 1.0
+        self.ramp_button.setText("Voltar rampa" if down else "Rampa")
+        if start == end:
+            return
+        self.ramp_animation.setStartValue(float(start))
+        self.ramp_animation.setEndValue(end)
+        self.ramp_animation.setDuration(max(1, int(RAMP_MS * abs(end - start))))
+        self.ramp_animation.start()
+
+    def set_ramp_level(self, value: float) -> None:
+        self.mixer.ramp = value
+        for channel in RAMP_CHANNELS:
+            self.strips[channel].show_level(value)
+        self.apply_mix()
+
+    def clear_ramp(self) -> None:
+        """Volta ao volume normal na hora (stop e troca de música)."""
+        self.ramp_animation.stop()
+        self.ramp_button.blockSignals(True)
+        self.ramp_button.setChecked(False)
+        self.ramp_button.blockSignals(False)
+        self.ramp_button.setText("Rampa")
+        self.set_ramp_level(1.0)
 
     def set_channel_visible(self, channel: str, visible: bool) -> None:
         self.mixer.set_visible(channel, visible)
@@ -413,7 +476,8 @@ class LivePage(QWidget):
             details = f"{song['artist'] or 'Artista não informado'} • {format_time(song['duration_ms'] or 0)}"
             bpm = f"{song['bpm']:g}" if song["bpm"] else "—"
             tile = SongTile(index, song["title"], details, f"{bpm} BPM • Tom: {song['musical_key'] or '—'}", image)
-            tile.clicked.connect(self.select_song)
+            tile.clicked.connect(lambda i: self.select_song(i, scroll=False))
+            tile.double_clicked.connect(self.play_song)
             self.song_row.addWidget(tile)
             self.tiles.append(tile)
         self.fit_tiles()
@@ -438,11 +502,13 @@ class LivePage(QWidget):
 
     def reset(self) -> None:
         self.cancel_countdown()
+        self.release_pads()
+        self.clear_ramp()
         self.finish_event()
         self.transport.load(None, 0)
         for player in (*self.pads.values(), self.loop_player):
             player.load(None)
-        self.current_songs, self.current_sections, self.current_chords = [], [], []
+        self.current_songs, self.current_sections = [], []
         self.current_index, self.song, self.signature = -1, None, ()
         self.custom_key, self.live_bpm = "", None
         self.remote_song_title = self.remote_bpm = None
@@ -455,16 +521,27 @@ class LivePage(QWidget):
         self.stage_notes.hide()
         self.update_tiles()
         self.update_key_bpm()
-        self.update_chord_display(0)
 
-    def select_song(self, index: int) -> None:
+    def play_song(self, index: int) -> None:
+        self.select_song(index, scroll=False)
+        if index == self.current_index and not self.transport.is_playing():
+            self.start_playback()
+
+    def select_song(self, index: int, scroll: bool = True) -> None:
         if not 0 <= index < len(self.current_songs):
+            return
+        # Clicar na música já carregada não reinicia o que está tocando.
+        if self.song and index == self.current_index and self.current_songs[index]["id"] == self.song["id"]:
             return
         song = self.database.song(int(self.current_songs[index]["id"]))
         if not song:
             return
         self.cancel_countdown()
         self.finish_event()
+        self.release_pads()
+        self.loop_player.player.stop()
+        self.transport.stop()
+        self.clear_ramp()
         self.current_index = index
         if self.performance_run_id is not None:
             self.performance_event_id = self.database.start_performance_event(self.performance_run_id, song["id"])
@@ -473,7 +550,8 @@ class LivePage(QWidget):
         self.live_bpm = None
         self.load_song_data(song)
         self.update_tiles()
-        self.song_area.ensureWidgetVisible(self.tiles[index])
+        if scroll:  # rolar no clique atrapalharia o duplo clique
+            self.song_area.ensureWidgetVisible(self.tiles[index])
 
     def step_song(self, direction: int) -> None:
         target = self.current_index + direction
@@ -485,7 +563,7 @@ class LivePage(QWidget):
                 "stage_notes")
         sections = tuple((row["name"], row["start_ms"]) for row in self.database.sections(song["id"]))
         return (
-            *(song[key] for key in keys), sections, len(self.database.song_chords(song["id"])),
+            *(song[key] for key in keys), sections,
             Path(str(song["file_path"])).is_file(),
         )
 
@@ -493,12 +571,10 @@ class LivePage(QWidget):
         self.song = song
         self.signature = self.song_signature(song)
         self.current_sections = self.database.sections(song["id"])
-        self.current_chords = self.database.song_chords(song["id"])
         self.remote_song_title = song["title"]
 
         original = song["original_key"] or song["musical_key"] or ""
         self.custom_key = song["musical_key"] or original
-        self.song_key_delta = key_delta(original, self.custom_key)
 
         duration = int(song["duration_ms"] or 0)
         if reload_audio:
@@ -520,11 +596,15 @@ class LivePage(QWidget):
                 self.strips["loop"].fader.setValue(80 if volume is None else volume)
             self.strips["loop"].set_missing(loop_file is None, f"Loop não encontrado: {loop_path}")
 
-        for layer, pad in self.pads.items():
-            path = pad_file(layer, self.custom_key)
-            pad.load(path)
+        paths = {layer: pad_file(layer, self.custom_key) for layer in PAD_CHANNELS}
+        resume_pads = self.pads_on
+        if resume_pads and any(self.pads[layer].path != path for layer, path in paths.items()):
+            self.release_pads()  # tom editado com o pad soando: troca com fade
+        for layer, path in paths.items():
+            self.pads[layer].load(path)
             self.strips[layer].set_missing(path is None, "Não há arquivo de pad para o tom desta música.")
-            pad.play()
+        if resume_pads:
+            self.play_pads()
 
         self.stage_notes.setText(f"Notas: {song['stage_notes']}" if song["stage_notes"] else "")
         self.stage_notes.setVisible(bool(song["stage_notes"]))
@@ -635,7 +715,8 @@ class LivePage(QWidget):
         self.play_button.setChecked(self.transport.is_playing())
         if self.countdown_active or not self.song:
             return
-        if self.transport.position() <= 250:
+        self.play_pads()
+        if self.countin_switch.isChecked() and self.transport.position() <= 250:
             self.countdown_active = True
             bpm = self.current_song_bpm()
             beat = max(100, int(60000 / bpm)) if bpm else 800
@@ -664,6 +745,9 @@ class LivePage(QWidget):
         self.cancel_countdown()
         self.transport.stop()
         self.loop_player.player.stop()
+        self.metronome_timer.stop()
+        self.release_pads()
+        self.clear_ramp()
         self.highlight_section(self.section_at(0))
 
     def toggle_play_pause(self) -> None:
@@ -693,7 +777,6 @@ class LivePage(QWidget):
                 return
         self.timeline.set_position(position_ms)
         self.highlight_section(self.section_at(position_ms))
-        self.update_chord_display(position_ms)
 
     # ---------- metrônomo, BPM e tom ----------
     def current_song_bpm(self) -> float | None:
@@ -732,7 +815,6 @@ class LivePage(QWidget):
     def change_transposition(self, steps: int) -> None:
         self.transpose_steps = max(-12, min(12, self.transpose_steps + steps))
         self.update_key_bpm()
-        self.update_chord_display(self.current_position_ms)
 
     def update_key_bpm(self) -> None:
         key = transpose_chord(self.custom_key, self.transpose_steps) if self.custom_key else "—"
@@ -741,20 +823,6 @@ class LivePage(QWidget):
         self.remote_bpm = bpm
         self.key_label.setText(f"Tom: {key}{shift}")
         self.bpm_label.setText(f"BPM: {bpm:g}" if bpm else "BPM: —")
-
-    def update_chord_display(self, position_ms: int) -> None:
-        if not self.current_chords:
-            self.chord_label.setText("")
-            self.next_chords_label.setText("Sem cifras para esta música" if self.song else "")
-            return
-        active = 0
-        for index, chord in enumerate(self.current_chords):
-            if position_ms >= chord["start_seconds"] * 1000:
-                active = index
-        shift = self.song_key_delta + self.transpose_steps
-        notes = [transpose_chord(c["note_fmt"], shift) for c in self.current_chords[active:active + 5]]
-        self.chord_label.setText(notes[0])
-        self.next_chords_label.setText("Próximas:  " + ("   ".join(notes[1:]) or "—"))
 
     # ---------- controle remoto, atalhos e encerramento ----------
     def remote_state(self) -> dict[str, Any]:
@@ -797,7 +865,7 @@ class LivePage(QWidget):
     def shutdown(self) -> None:
         self.cancel_countdown()
         self.transport.stop()
-        for player in (*self.pads.values(), self.loop_player):
+        for player in (*self.pads.values(), *(pad for _, pad in self.releasing), self.loop_player):
             player.player.stop()
         if self.remote_server is not None:
             self.remote_server.close()
